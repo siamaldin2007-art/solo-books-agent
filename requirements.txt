@@ -1,10 +1,9 @@
 flask
 requests
-gunicorn
-Pillow
-uharfbuzz
-moviepy==1.0.3
-imageio-ffmpeg
 numpy
+pillow
+moviepy==1.0.3
 PyMuPDF
 reportlab
+pytz
+gunicorn
