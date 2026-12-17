@@ -25,6 +25,15 @@ from reportlab.pdfbase.ttfonts import TTFont
 from flask import Flask, jsonify, request
 
 app = Flask(__name__)
+@app.route('/webhook', methods=['GET'])
+def webhook_verify():
+    mode = request.args.get('hub.mode')
+    token = request.args.get('hub.verify_token')
+    challenge = request.args.get('hub.challenge')
+    if mode and token:
+        if mode == 'subscribe' and token == os.environ.get('VERIFY_TOKEN'):
+            return challenge, 200
+    return 'Forbidden', 403
 
 # ==========================================
 # কম র‍্যাম ও স্টোরেজ সুরক্ষা সিস্টেম
