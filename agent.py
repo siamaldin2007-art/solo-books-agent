@@ -25,6 +25,8 @@ from reportlab.pdfbase.ttfonts import TTFont
 from flask import Flask, jsonify, request
 
 app = Flask(__name__)
+
+
 @app.route('/webhook', methods=['GET'])
 def webhook_verify():
     mode = request.args.get('hub.mode')
@@ -35,6 +37,7 @@ def webhook_verify():
             return challenge, 200
     return 'Forbidden', 403
 
+
 # ==========================================
 # কম র‍্যাম ও স্টোরেজ সুরক্ষা সিস্টেম
 # ==========================================
@@ -43,8 +46,9 @@ HEAVY_TASK_LOCK = threading.Semaphore(1)
 
 def free_memory_and_files(*file_paths):
     """কাজ শেষ হওয়া মাত্র সার্ভারের স্টোরেজ ও র‍্যাম খালি করে দেয়"""
-    for path in file_paths:
-        if path and os.path.exists(path):
+    unique_paths = set(p for p in file_paths if p)
+    for path in unique_paths:
+        if os.path.exists(path):
             try:
                 os.remove(path)
             except Exception:
@@ -81,7 +85,13 @@ STORAGE_CHANNEL_ID = os.environ.get("STORAGE_CHANNEL_ID")
 ADMIN_CHAT_ID = os.environ.get("ADMIN_CHAT_ID")
 DEFAULT_POST_TIME = os.environ.get("POST_TIME", "20:00")
 
-# Facebook পেজ অটো-পাবলিশ ভেরিয়েবল (বসালেই সচল হবে)
+# Make.com Webhook URL (Facebook অটো-পাবলিশের জন্য)
+MAKE_WEBHOOK_URL = os.environ.get(
+    "MAKE_WEBHOOK_URL",
+    "https://hook.eu1.make.com/htu5qjl3c9ctikj2wchvmx5qe5vrbbdo"
+)
+
+# Facebook পেজ অটো-পাবলিশ ভেরিয়েবল (বসালেই Direct API সচল হবে)
 FB_PAGE_ID = os.environ.get("FB_PAGE_ID")
 FB_PAGE_ACCESS_TOKEN = os.environ.get("FB_PAGE_ACCESS_TOKEN")
 
@@ -122,6 +132,7 @@ DYNAMIC_MODEL_CACHE = {
     "models": [],
     "last_updated": 0
 }
+MODEL_CACHE_LOCK = threading.Lock()
 
 
 def ensure_bangla_fonts():
@@ -181,7 +192,6 @@ def dispatch_heavy_task_to_best_server(task_type, chat_id, payload="", aspect_ra
             try:
                 res = HTTP.get(f"{w_url}/health", timeout=(3, 6)).json()
                 score = res.get("score", -1)
-                # যে সার্ভারের র‍্যাম বেশি (যেমন Hugging Face 16GB) বা এই সার্ভার ব্যস্ত হলে সেখানে পাঠাবে
                 if score > best_score and (best_score < 400 or score > best_score + 500):
                     best_score = score
                     best_url = w_url
@@ -210,12 +220,53 @@ def dispatch_heavy_task_to_best_server(task_type, chat_id, payload="", aspect_ra
 
 
 # ==========================================
-# Facebook ও YouTube অটো-পাবলিশিং ইঞ্জিন (Plug-and-Play)
+# Telegram ফাইলের সরাসরি ডাউনলোড লিংক বের করার হেল্পার (Make.com এর জন্য)
 # ==========================================
 
-def publish_to_facebook(photo_path=None, video_path=None, caption=""):
-    if not FB_PAGE_ID or not FB_PAGE_ACCESS_TOKEN:
-        return False, "Facebook টোকেন (`FB_PAGE_ID` বা `FB_PAGE_ACCESS_TOKEN`) এখনো সেট করা হয়নি।"
+def get_telegram_file_url(file_id):
+    if not file_id or not TELEGRAM_TOKEN:
+        return None
+    try:
+        res = HTTP.get(f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/getFile?file_id={file_id}", timeout=(10, 20)).json()
+        if res.get("ok"):
+            file_path = res["result"]["file_path"]
+            return f"https://api.telegram.org/file/bot{TELEGRAM_TOKEN}/{file_path}"
+    except Exception as e:
+        print(f"ফাইল URL তৈরির ত্রুটি: {e}")
+    return None
+
+
+# ==========================================
+# Facebook (Make.com Webhook + Direct API) ও YouTube অটো-পাবলিশিং ইঞ্জিন
+# ==========================================
+
+def send_to_make_webhook(caption, photo_url=None, video_url=None):
+    if not MAKE_WEBHOOK_URL:
+        return False, "MAKE_WEBHOOK_URL সেট করা নেই।"
+    try:
+        payload = {
+            "platform": "facebook",
+            "caption": caption,
+            "image_url": photo_url or "",
+            "video_url": video_url or "",
+            "timestamp": datetime.now(pytz.timezone("Asia/Dhaka")).strftime("%Y-%m-%d %H:%M:%S")
+        }
+        res = HTTP.post(MAKE_WEBHOOK_URL, json=payload, timeout=(15, 30))
+        if res.status_code in [200, 201, 202]:
+            return True, "Make.com ওয়েবহুকে সফলভাবে পাঠানো হয়েছে!"
+        return False, f"Make.com এরর (কোড: {res.status_code}): {res.text[:200]}"
+    except Exception as e:
+        return False, f"Make.com পাঠাতে ত্রুটি: {e}"
+
+
+def publish_to_facebook(photo_path=None, video_path=None, caption="", photo_file_id=None, video_file_id=None):
+    # যদি সরাসরি Facebook API টোকেন না থাকে, তবে Make.com ওয়েবহুক ব্যবহার করবে
+    if not (FB_PAGE_ID and FB_PAGE_ACCESS_TOKEN):
+        if MAKE_WEBHOOK_URL:
+            photo_url = get_telegram_file_url(photo_file_id) if photo_file_id else None
+            video_url = get_telegram_file_url(video_file_id) if video_file_id else None
+            return send_to_make_webhook(caption, photo_url, video_url)
+        return False, "Facebook টোকেন (`FB_PAGE_ID` বা `FB_PAGE_ACCESS_TOKEN`) অথবা `MAKE_WEBHOOK_URL` এখনো সেট করা হয়নি।"
 
     results = []
     if photo_path and os.path.exists(photo_path):
@@ -347,15 +398,19 @@ def publish_approved_draft(chat_id, draft_id):
     yt_video_id = draft.get("yt_video_file_id") or fb_video_id
     yt_thumb_id = draft.get("yt_thumb_file_id")
 
+    use_direct_fb = bool(FB_PAGE_ID and FB_PAGE_ACCESS_TOKEN)
+    use_yt = bool(YOUTUBE_CLIENT_ID and YOUTUBE_CLIENT_SECRET and YOUTUBE_REFRESH_TOKEN)
+
     ts = int(time.time())
-    local_fb_photo = f"pub_fb_photo_{ts}.png" if fb_photo_id else None
-    local_fb_video = f"pub_fb_video_{ts}.mp4" if fb_video_id else None
-    local_yt_video = f"pub_yt_video_{ts}.mp4" if yt_video_id else None
-    local_yt_thumb = f"pub_yt_thumb_{ts}.png" if yt_thumb_id else None
+    local_fb_photo = f"pub_fb_photo_{ts}.png" if (use_direct_fb and fb_photo_id) else None
+    local_fb_video = f"pub_fb_video_{ts}.mp4" if (use_direct_fb and fb_video_id) else None
+    local_yt_video = f"pub_yt_video_{ts}.mp4" if (use_yt and yt_video_id) else None
+    local_yt_thumb = f"pub_yt_thumb_{ts}.png" if (use_yt and yt_thumb_id) else None
 
     try:
         send_telegram_message(chat_id, "🚀 আপনার অনুমোদিত কনটেন্ট Facebook ও YouTube-এ পাবলিশ করা হচ্ছে...")
 
+        # শুধুমাত্র যখন Direct API চালু থাকে তখনই সার্ভারে ফাইল ডাউনলোড হবে (Make.com-এ সরাসরি লিংক যাবে)
         if local_fb_photo:
             download_telegram_file(fb_photo_id, local_fb_photo)
         if local_fb_video:
@@ -369,7 +424,10 @@ def publish_approved_draft(chat_id, draft_id):
             download_telegram_file(yt_thumb_id, local_yt_thumb)
 
         report_lines = []
-        fb_ok, fb_msg = publish_to_facebook(local_fb_photo, local_fb_video, pkg.get("fb_caption", ""))
+        fb_ok, fb_msg = publish_to_facebook(
+            local_fb_photo, local_fb_video, pkg.get("fb_caption", ""),
+            photo_file_id=fb_photo_id, video_file_id=fb_video_id
+        )
         report_lines.append(f"📘 **Facebook:** {fb_msg}")
 
         yt_ok, yt_msg = publish_to_youtube(local_yt_video, pkg.get("yt_title", "New Video"), pkg.get("yt_description", ""), local_yt_thumb)
@@ -384,12 +442,15 @@ def publish_approved_draft(chat_id, draft_id):
 
 
 # ==========================================
-# ৩-স্তরের AI ইঞ্জিন (Gemini Auto-Discovery + OpenRouter + No-Key Free AI)
+# ৩-স্তরের AI ইঞ্জিন (ব্যাকগ্রাউন্ড ক্যাশিংসহ অটো-ডিসকভারি + OpenRouter + No-Key Free AI)
 # ==========================================
 
-def get_available_gemini_models():
-    now = time.time()
-    if now - DYNAMIC_MODEL_CACHE["last_updated"] < 43200 and DYNAMIC_MODEL_CACHE["models"]:
+def refresh_gemini_models_cache():
+    """ব্যাকগ্রাউন্ডে সচল, ফ্রি ও দ্রুততম Gemini মডেলগুলো খুঁজে ক্যাশ করে"""
+    if not GEMINI_API_KEY:
+        return []
+
+    if not MODEL_CACHE_LOCK.acquire(blocking=False):
         return DYNAMIC_MODEL_CACHE["models"]
 
     try:
@@ -436,14 +497,34 @@ def get_available_gemini_models():
 
         if selected_names:
             DYNAMIC_MODEL_CACHE["models"] = selected_names
-            DYNAMIC_MODEL_CACHE["last_updated"] = now
-        else:
+            DYNAMIC_MODEL_CACHE["last_updated"] = time.time()
+        elif candidates:
             DYNAMIC_MODEL_CACHE["models"] = candidates[:5]
-            DYNAMIC_MODEL_CACHE["last_updated"] = now
+            DYNAMIC_MODEL_CACHE["last_updated"] = time.time()
     except Exception as e:
         print(f"মডেল ডিসকভারি ত্রুটি: {e}")
+    finally:
+        MODEL_CACHE_LOCK.release()
 
     return DYNAMIC_MODEL_CACHE["models"]
+
+
+def get_available_gemini_models():
+    """ক্যাশ থেকে সাথে সাথে মডেল দেয়, যাতে ইউজারকে অপেক্ষা করতে না হয়"""
+    if DYNAMIC_MODEL_CACHE["models"]:
+        return DYNAMIC_MODEL_CACHE["models"]
+    return refresh_gemini_models_cache()
+
+
+def background_model_cache_loop():
+    """সার্ভার চালু হতেই এবং প্রতি ১২ ঘণ্টা পরপর ব্যাকগ্রাউন্ডে মডেল ক্যাশ আপডেট করে"""
+    while True:
+        if GEMINI_API_KEY:
+            try:
+                refresh_gemini_models_cache()
+            except Exception as e:
+                print(f"ব্যাকগ্রাউন্ড মডেল ক্যাশ ত্রুটি: {e}")
+        time.sleep(43200)
 
 
 def call_openrouter(prompt_text, system_instruction="তুমি একজন অত্যন্ত বুদ্ধিমান বাংলা AI এজেন্ট। সবসময় পরিচ্ছন্ন বাংলায় উত্তর দেবে।"):
@@ -1283,7 +1364,7 @@ def process_natural_command(chat_id, user_text):
             has_photo = "হ্যাঁ (সেভ করা আছে)" if BOT_MEMORY.get("main_photo_file_id") else "না (এখনো দেওয়া হয়নি)"
             metrics = get_server_metrics()
             active_models = DYNAMIC_MODEL_CACHE["models"][:3] if DYNAMIC_MODEL_CACHE["models"] else ["Auto-Discovering..."]
-            fb_status = "✅ চালু" if (FB_PAGE_ID and FB_PAGE_ACCESS_TOKEN) else "⏳ টোকেন বাকি"
+            fb_status = "✅ চালু (Direct API)" if (FB_PAGE_ID and FB_PAGE_ACCESS_TOKEN) else ("✅ চালু (Make.com Webhook)" if MAKE_WEBHOOK_URL else "⏳ টোকেন বাকি")
             yt_status = "✅ চালু" if (YOUTUBE_CLIENT_ID and YOUTUBE_CLIENT_SECRET and YOUTUBE_REFRESH_TOKEN) else "⏳ টোকেন বাকি"
 
             send_telegram_message(
@@ -1512,6 +1593,7 @@ def keep_alive_self_ping():
                 pass
 
 
+threading.Thread(target=background_model_cache_loop, daemon=True).start()
 threading.Thread(target=telegram_polling, daemon=True).start()
 if SERVER_ROLE != "WORKER":
     threading.Thread(target=daily_scheduler_loop, daemon=True).start()
@@ -1530,7 +1612,8 @@ def home():
         "role": SERVER_ROLE,
         "workers_connected": len(WORKER_URLS),
         "openrouter_enabled": bool(OPENROUTER_API_KEY),
-        "facebook_ready": bool(FB_PAGE_ID and FB_PAGE_ACCESS_TOKEN),
+        "facebook_ready": bool((FB_PAGE_ID and FB_PAGE_ACCESS_TOKEN) or MAKE_WEBHOOK_URL),
+        "make_webhook_enabled": bool(MAKE_WEBHOOK_URL),
         "youtube_ready": bool(YOUTUBE_CLIENT_ID and YOUTUBE_CLIENT_SECRET and YOUTUBE_REFRESH_TOKEN),
         "auto_models": DYNAMIC_MODEL_CACHE["models"],
         "started_at_bd": START_TIME,
