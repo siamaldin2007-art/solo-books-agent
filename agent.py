@@ -79,9 +79,10 @@ STORAGE_CHANNEL_ID = os.environ.get("STORAGE_CHANNEL_ID")
 ADMIN_CHAT_ID = os.environ.get("ADMIN_CHAT_ID")
 DEFAULT_POST_TIME = os.environ.get("POST_TIME", "20:00")
 
-# Facebook পেজ অটো-পাবলিশ ভেরিয়েবল
+# Facebook পেজ অটো-পাবলিশ ও ওয়েবহুক ভেরিয়েবল
 FB_PAGE_ID = os.environ.get("FB_PAGE_ID")
 FB_PAGE_ACCESS_TOKEN = os.environ.get("FB_PAGE_ACCESS_TOKEN")
+FB_VERIFY_TOKEN = os.environ.get("FB_VERIFY_TOKEN", "my_secret_token_123")
 
 # YouTube চ্যানেল অটো-পাবলিশ ভেরিয়েবল
 YOUTUBE_CLIENT_ID = os.environ.get("YOUTUBE_CLIENT_ID")
@@ -1085,7 +1086,7 @@ def build_and_send_daily_package(target_chat_id, custom_topic=None):
             compose_with_main_photo(fb_raw, main_photo_local if has_main else None, pkg["fb_visual_title"], fb_photo, is_youtube=False)
             free_memory_and_files(fb_raw, main_photo_local)
 
-            # Facebook Reel (1:1) — ইউজারের চাহিদা অনুযায়ী
+            # Facebook Reel (1:1)
             fb_reel_ratio = BOT_MEMORY.get("fb_reel_format", "1:1")
             generate_video_by_aspect(pkg["fb_bg_prompt"], fb_reel_ratio, pkg["fb_visual_title"], use_main_photo=True, video_path=fb_reel)
 
@@ -1228,7 +1229,7 @@ def extract_pdf_style(pdf_path):
     dominant_color = (0.1, 0.1, 0.1)
     for page in doc[:2]:
         sample_text += page.get_text("text")[:1500]
-        for b in page.get_text("dict").get("blocks", []):
+        for b in page.get("dict").get("blocks", []) if hasattr(page, "dict") else page.get_text("dict").get("blocks", []):
             for l in b.get("lines", []):
                 for s in l.get("spans", []):
                     c = s.get("color", 0)
@@ -1374,6 +1375,8 @@ def download_telegram_file(file_id, save_path):
 
 
 def send_telegram_message(chat_id, text, reply_markup=None):
+    if not chat_id or not TELEGRAM_TOKEN:
+        return
     for i in range(0, len(text), 4000):
         chunk = text[i:i+4000]
         payload = {"chat_id": chat_id, "text": chunk}
@@ -1417,8 +1420,6 @@ def send_telegram_video(chat_id, video_path, caption=""):
             timeout=(15, 90)
         )
     return res.json() if res.status_code == 200 else None
-
-
 # ==========================================
 # স্মার্ট ইন্টেন্ট এক্সিকিউটর
 # ==========================================
@@ -1438,7 +1439,6 @@ def process_natural_command(chat_id, user_text):
         payload = intent.get("clean_payload", user_text)
         aspect_ratio = intent.get("aspect_ratio", "1:1")
 
-        # দ্রুত শর্টকাট: সম্প্রতি পাঠানো ছবি রেখে "পোস্ট করো" বললে সরাসরি পোস্ট
         lower_text = user_text.lower()
         if any(w in lower_text for w in ["পোস্ট করো", "পোস্ট করে দাও", "post it", "post koro", "পাবলিশ করো"]):
             last_photo = LAST_USER_PHOTO.get(chat_id)
@@ -1583,6 +1583,8 @@ def process_natural_command(chat_id, user_text):
 
     except Exception as e:
         send_telegram_message(chat_id, f"কাজটি প্রসেস করতে গিয়ে সমস্যা হয়েছে: {str(e)}")
+
+
 def handle_voice_message(chat_id, voice_id):
     local_voice = f"user_voice_{int(time.time())}.ogg"
     send_telegram_message(chat_id, "🎙 আপনার ভয়েস মেসেজটি শুনছি...")
@@ -1598,8 +1600,6 @@ def handle_voice_message(chat_id, voice_id):
 
 
 def handle_photo_message(chat_id, file_id, caption):
-    """এখন আর না চাইতেই প্রিভিউ কার্ড বানাবে না!"""
-    # সর্বশেষ পাঠানো ছবিটি মনে রাখে যেন পরে "এটা পোস্ট করো" বললেই পোস্ট করে
     LAST_USER_PHOTO[chat_id] = {
         "file_id": file_id,
         "caption": caption,
@@ -1608,18 +1608,15 @@ def handle_photo_message(chat_id, file_id, caption):
     cap_lower = (caption or "").lower()
 
     try:
-        # ১. স্পষ্টভাবে মেইন ছবি সেভ করতে বললে
         if any(k in cap_lower for k in ["মেইন ছবি", "main photo", "পেইজের ছবি", "পেজের ছবি"]):
             BOT_MEMORY["main_photo_file_id"] = file_id
             archive_file_to_channel(file_id, "photo", "পেজের মেইন ছবি (Main Avatar)")
             sync_memory_to_channel("পেজের মেইন ছবি আপডেট করা হয়েছে।")
             send_telegram_message(chat_id, "✅ আপনার পেজের মেইন ছবিটি স্থায়ীভাবে সেভ করা হয়েছে!")
 
-        # ২. স্পষ্টভাবে Facebook-এ পোস্ট করতে বললে
         elif any(k in cap_lower for k in ["post", "পোস্ট", "publish", "পাবলিশ", "আপলোড", "upload", "caption", "ক্যাপশন", "ফেসবুক", "fb", "পেজে"]):
             post_saved_photo_to_facebook(chat_id, file_id, caption)
 
-        # ৩. শুধুমাত্র স্পষ্টভাবে "প্রিভিউ কার্ড" বা "কার্ড বানাও" বললে
         elif any(k in cap_lower for k in ["প্রিভিউ কার্ড", "preview card", "কার্ড বানাও", "কার্ড তৈরি"]):
             ts = int(time.time())
             local_sample = f"sample_card_{ts}.jpg"
@@ -1634,7 +1631,6 @@ def handle_photo_message(chat_id, file_id, caption):
                 finally:
                     free_memory_and_files(local_sample, out_card)
 
-        # ৪. ক্যাপশন না দিলে বা অস্পষ্ট হলে: নিজে থেকে কিছু না বানিয়ে অপশন জিজ্ঞাসা করবে
         else:
             keyboard = {
                 "inline_keyboard": [
@@ -1733,7 +1729,6 @@ def telegram_polling():
                     except Exception:
                         pass
 
-                    # সদ্য পাঠানো ছবির ইনলাইন অ্যাকশন বাটন
                     if data == "photo_act_fbpost":
                         last_photo = LAST_USER_PHOTO.get(chat_id)
                         if last_photo:
@@ -1766,7 +1761,6 @@ def telegram_polling():
                                         free_memory_and_files(local_s, out_c)
                             threading.Thread(target=run_card, daemon=True).start()
 
-                    # দৈনিক ড্রাফট পাবলিশিং বাটনসমূহ
                     elif data.startswith("approve_all_"):
                         draft_id = data.replace("approve_all_", "", 1)
                         threading.Thread(target=publish_approved_draft, args=(chat_id, draft_id, "all"), daemon=True).start()
@@ -1862,7 +1856,7 @@ if os.environ.get("RUN_MAIN") != "false":
 
 
 # ==========================================
-# Flask ওয়েব, লাইভ ওয়েবসাইট প্রিভিউ ও মাল্টি-সার্ভার রাউটসমূহ
+# Flask ওয়েব, ফেসবুক ওয়েবহুক (/webhook) ও মাল্টি-সার্ভার রাউটসমূহ
 # ==========================================
 @app.route("/")
 def home():
@@ -1871,6 +1865,7 @@ def home():
         "server": SERVER_NAME,
         "role": SERVER_ROLE,
         "facebook_ready": bool(FB_PAGE_ID and FB_PAGE_ACCESS_TOKEN),
+        "webhook_ready": True,
         "youtube_ready": bool(YOUTUBE_CLIENT_ID and YOUTUBE_CLIENT_SECRET and YOUTUBE_REFRESH_TOKEN),
         "fb_reel_ratio": "1:1",
         "auto_models": DYNAMIC_MODEL_CACHE["models"],
@@ -1879,6 +1874,53 @@ def home():
         "pending_drafts": len(PENDING_DRAFTS),
         "website_previews": len(WEBSITE_PREVIEWS)
     })
+
+
+@app.route("/webhook", methods=["GET", "POST"])
+def facebook_webhook():
+    # ১. মেটার ওয়েবহুক ভেরিফিকেশন (User এবং Page উভয়ের জন্য GET রিকোয়েস্ট)
+    if request.method == "GET":
+        mode = request.args.get("hub.mode")
+        token = request.args.get("hub.verify_token")
+        challenge = request.args.get("hub.challenge")
+
+        if mode and token:
+            if mode == "subscribe" and token == FB_VERIFY_TOKEN:
+                print("WEBHOOK_VERIFIED SUCCESSFULLY")
+                return challenge, 200
+            else:
+                return "Verification token mismatch", 403
+        return "Bad Request", 400
+
+    # ২. ফেসবুক পেজের নতুন মেসেজ ও কমেন্ট গ্রহণ (POST রিকোয়েস্ট)
+    if request.method == "POST":
+        data = request.get_json(silent=True) or {}
+        if data.get("object") in ["page", "user"]:
+            for entry in data.get("entry", []):
+                # নতুন ইনবক্স মেসেজ এলে
+                if "messaging" in entry:
+                    for event in entry["messaging"]:
+                        sender_id = event.get("sender", {}).get("id")
+                        message = event.get("message", {})
+                        text = message.get("text")
+                        if text and ADMIN_CHAT_ID:
+                            alert = f"📩 ফেসবুক পেজে নতুন মেসেজ!\nপ্রেরক ID: {sender_id}\nমেসেজ: {text}"
+                            threading.Thread(target=send_telegram_message, args=(ADMIN_CHAT_ID, alert), daemon=True).start()
+
+                # নতুন কমেন্ট বা পোস্ট আপডেট এলে
+                if "changes" in entry:
+                    for change in entry["changes"]:
+                        field = change.get("field")
+                        value = change.get("value", {})
+                        if field == "feed" and value.get("item") == "comment" and value.get("verb") == "add":
+                            sender_name = value.get("from", {}).get("name", "অজানা ইউজার")
+                            comment_text = value.get("message", "")
+                            if comment_text and ADMIN_CHAT_ID:
+                                alert = f"💬 ফেসবুক পেজে নতুন কমেন্ট!\nনাম: {sender_name}\nকমেন্ট: {comment_text}"
+                                threading.Thread(target=send_telegram_message, args=(ADMIN_CHAT_ID, alert), daemon=True).start()
+
+            return "EVENT_RECEIVED", 200
+        return "Not Found", 404
 
 
 @app.route("/preview/<site_id>")
