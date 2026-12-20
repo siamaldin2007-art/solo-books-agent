@@ -61,7 +61,7 @@ def create_resilient_session():
         status_forcelist=[429, 500, 502, 503, 504],
         allowed_methods=["HEAD", "GET", "POST", "PUT", "OPTIONS"]
     )
-    adapter = HTTPAdapter(max_retries=retry_strategy, pool_connections=15, pool_maxsize=15)
+    adapter = HTTPAdapter(max_retries=retry_strategy, pool_connections=20, pool_maxsize=20)
     session.mount("https://", adapter)
     session.mount("http://", adapter)
     return session
@@ -229,7 +229,7 @@ def dispatch_heavy_task_to_best_server(task_type, chat_id, payload="", aspect_ra
 
 
 # ==========================================
-# Facebook (Photo + 1:1 Reel/Video আলাদা ক্যাপশনে) ও YouTube অটো-পাবলিশিং ইঞ্জিন
+# Facebook (Photo + Carousel + 1:1 Reel/Video আলাদা ক্যাপশনে) ও YouTube অটো-পাবলিশিং ইঞ্জিন
 # ==========================================
 def publish_facebook_photo(photo_path, caption=""):
     if not (FB_PAGE_ID and FB_PAGE_ACCESS_TOKEN):
@@ -251,6 +251,56 @@ def publish_facebook_photo(photo_path, caption=""):
         return False, f"ছবি পোস্ট এরর: {err_msg}"
     except Exception as e:
         return False, f"ছবি আপলোড ত্রুটি: {e}"
+
+
+def publish_facebook_carousel(photo_paths, caption=""):
+    """একাধিক ছবি (সর্বোচ্চ ১০টি প্রিভিউ কার্ড) একসাথে একটি Facebook পোস্ট হিসেবে পাবলিশ করে"""
+    if not (FB_PAGE_ID and FB_PAGE_ACCESS_TOKEN):
+        return False, "Facebook টোকেন (FB_PAGE_ID বা FB_PAGE_ACCESS_TOKEN) সেট করা হয়নি।"
+
+    valid_paths = [p for p in photo_paths if p and os.path.exists(p)]
+    if not valid_paths:
+        return False, "আপলোড করার জন্য কোনো ছবির ফাইল পাওয়া যায়নি।"
+
+    if len(valid_paths) == 1:
+        return publish_facebook_photo(valid_paths[0], caption)
+
+    attached_media = []
+    photo_url = f"https://graph.facebook.com/v21.0/{FB_PAGE_ID}/photos"
+
+    for path in valid_paths[:10]:
+        try:
+            with open(path, "rb") as f:
+                res = HTTP.post(
+                    photo_url,
+                    data={"published": "false", "access_token": FB_PAGE_ACCESS_TOKEN},
+                    files={"source": f},
+                    timeout=(15, 60)
+                ).json()
+            if "id" in res:
+                attached_media.append({"media_fbid": res["id"]})
+            else:
+                print(f"ক্যারোজেলের ছবি আপলোড এরর ({path}): {res}")
+        except Exception as e:
+            print(f"ক্যারোজেলের ছবি আপলোড ত্রুটি ({path}): {e}")
+
+    if not attached_media:
+        return False, "কোনো ছবিই ফেসবুকে আপলোড করা সম্ভব হয়নি।"
+
+    try:
+        feed_url = f"https://graph.facebook.com/v21.0/{FB_PAGE_ID}/feed"
+        payload = {
+            "message": caption,
+            "attached_media": json.dumps(attached_media),
+            "access_token": FB_PAGE_ACCESS_TOKEN
+        }
+        feed_res = HTTP.post(feed_url, data=payload, timeout=(15, 45)).json()
+        if "id" in feed_res:
+            return True, f"ক্যারোজেল পোস্ট ({len(attached_media)}টি ছবি) পাবলিশ হয়েছে (ID: {feed_res['id']})"
+        err_msg = feed_res.get("error", {}).get("message", str(feed_res))
+        return False, f"ক্যারোজেল পোস্ট এরর: {err_msg}"
+    except Exception as e:
+        return False, f"ক্যারোজেল পাবলিশ ত্রুটি: {e}"
 
 
 def publish_facebook_reel_or_video(video_path, caption="", as_reel=True):
@@ -528,9 +578,10 @@ def publish_approved_draft(chat_id, draft_id, target="all"):
     finally:
         free_memory_and_files(local_fb_photo, local_fb_video, local_yt_video, local_yt_thumb)
 # ==========================================
-# ৩-স্তরের AI ইঞ্জিন (Gemini + Search Grounding + OpenRouter + Free AI)
+# ৩-স্তরের AI ইঞ্জিন (ভবিষ্যতের যেকোনো Google AI মডেল অটো-সাপোর্ট + Search Grounding + OpenRouter + Free AI)
 # ==========================================
 def refresh_gemini_models_cache():
+    """গুগলের API থেকে যেকোনো নতুন/যেকোনো নামের generateContent মডেল স্বয়ংক্রিয়ভাবে খুঁজে ক্যাশ করে"""
     if not GEMINI_API_KEY:
         return []
 
@@ -546,11 +597,13 @@ def refresh_gemini_models_cache():
         all_models = res.json().get("models", [])
         candidates = []
 
+        skip_keywords = ("embedding", "imagen", "veo", "tts", "audio", "robotics", "aqa", "bis")
         for m in all_models:
             name = m.get("name", "").replace("models/", "")
             methods = m.get("supportedGenerationMethods", [])
-            if "generateContent" in methods and name.startswith("gemini-"):
-                if any(skip in name for skip in ["embedding", "imagen", "veo", "tts", "audio", "robotics"]):
+            # যে নামেই আসুক না কেন, generateContent সাপোর্ট করলেই এবং নন-টেক্সট না হলেই গ্রহণ করবে
+            if "generateContent" in methods:
+                if any(skip in name.lower() for skip in skip_keywords):
                     continue
                 candidates.append(name)
 
@@ -559,9 +612,14 @@ def refresh_gemini_models_cache():
             return float(nums[0]) if nums else 0.0
 
         candidates.sort(key=extract_version, reverse=True)
-        preferred = [m for m in candidates if "flash" in m] + [m for m in candidates if "flash" not in m]
+        preferred = (
+            [m for m in candidates if "flash" in m.lower()]
+            + [m for m in candidates if "pro" in m.lower() and "flash" not in m.lower()]
+            + [m for m in candidates if "flash" not in m.lower() and "pro" not in m.lower()]
+        )
+
         fast_and_free = []
-        for model_name in preferred[:6]:
+        for model_name in preferred[:10]:
             try:
                 test_url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={GEMINI_API_KEY}"
                 t_start = time.time()
@@ -583,7 +641,7 @@ def refresh_gemini_models_cache():
             DYNAMIC_MODEL_CACHE["models"] = selected_names
             DYNAMIC_MODEL_CACHE["last_updated"] = time.time()
         elif preferred:
-            DYNAMIC_MODEL_CACHE["models"] = preferred[:4]
+            DYNAMIC_MODEL_CACHE["models"] = preferred[:5]
             DYNAMIC_MODEL_CACHE["last_updated"] = time.time()
     except Exception as e:
         print(f"মডেল ডিসকভারি ত্রুটি: {e}")
@@ -784,6 +842,10 @@ def analyze_user_intent(user_text, chat_id=None):
     has_draft = bool(PENDING_DRAFTS)
     has_last_photo = bool(chat_id and chat_id in LAST_USER_PHOTO)
 
+    lower_t = user_text.lower()
+    if any(w in lower_t for w in ["ক্যারোজেল", "কোরাসল", "carousel", "১০টা ছবি", "10টা ছবি", "১০ টি ছবি", "10 টি ছবি", "১০টি প্রিভিউ", "একাধিক ছবি"]):
+        return {"action": "create_carousel", "aspect_ratio": "1:1", "clean_payload": user_text}
+
     router_prompt = (
         "তুমি একটি স্মার্ট AI এজেন্টের ব্রেইন (Intent Router)। ইউজারের মেসেজটি পড়ে বুঝে নাও সে কী করতে বলছে এবং নিচের JSON ফরম্যাটে উত্তর দাও:\n\n"
         f"বর্তমান সেভ করা নিয়মাবলি: {learned_rules}\n"
@@ -797,15 +859,16 @@ def analyze_user_intent(user_text, chat_id=None):
         "3. 'set_schedule' — পোস্ট বা কনটেন্ট তৈরির সময় নির্ধারণ বা পরিবর্তন করতে বললে।\n"
         "4. 'teach_rule' — ভবিষ্যতের জন্য কোনো স্থায়ী নিয়ম, টার্গেট অডিয়েন্স, বিষয় বা নির্দেশনা মনে রাখতে বললে।\n"
         "5. 'generate_now' — এখনই ইউটিউব/ফেসবুকের দৈনিক কনটেন্ট প্যাকেজ তৈরি করতে বললে।\n"
-        "6. 'create_preview_card' — ইউজার যদি স্পষ্টভাবে 'প্রিভিউ কার্ড' বানাতে বলে।\n"
-        "7. 'create_image' — আলাদাভাবে কোনো ছবি বানাতে বললে।\n"
-        "8. 'create_video' — আলাদাভাবে কোনো ভিডিও বা রিলস/শর্টস বানাতে বললে (Facebook রিলসের ডিফল্ট রেশিও 1:1)।\n"
-        "9. 'create_website' — কোনো স্থান, প্রতিষ্ঠান বা ব্যবসার জন্য ওয়েবসাইট বানাতে বললে।\n"
-        "10. 'show_status' — বট কী কী নিয়ম শিখেছে, কোন সার্ভার চলছে বা ফেসবুক/ইউটিউব কানেক্টেড আছে কি না জানতে চাইলে।\n"
-        "11. 'general_task' — ওপরেরগুলো ছাড়া অন্য যেকোনো নতুন কাজ, প্রশ্ন বা সাধারণ কথাবার্তা।\n\n"
+        "6. 'create_preview_card' — ইউজার যদি স্পষ্টভাবে একটি মাত্র 'প্রিভিউ কার্ড' বানাতে বলে।\n"
+        "7. 'create_carousel' — ইউজার যদি ক্যারোজেল, ১০টি ছবি বা একাধিক প্রিভিউ কার্ড একসাথে বানাতে/পোস্ট করতে বলে।\n"
+        "8. 'create_image' — আলাদাভাবে কোনো ছবি বানাতে বললে।\n"
+        "9. 'create_video' — আলাদাভাবে কোনো ভিডিও বা রিলস/শর্টস বানাতে বললে (Facebook রিলসের ডিফল্ট রেশিও 1:1)।\n"
+        "10. 'create_website' — কোনো স্থান, প্রতিষ্ঠান বা ব্যবসার জন্য ওয়েবসাইট বানাতে বললে।\n"
+        "11. 'show_status' — বট কী কী নিয়ম শিখেছে, কোন সার্ভার চলছে বা ফেসবুক/ইউটিউব কানেক্টেড আছে কি না জানতে চাইলে।\n"
+        "12. 'general_task' — ওপরেরগুলো ছাড়া অন্য যেকোনো নতুন কাজ, প্রশ্ন বা সাধারণ কথাবার্তা।\n\n"
         "শুধুমাত্র নিচের JSON ফরম্যাটে উত্তর দাও:\n"
         "{\n"
-        '  "action": "উপরের ১১টির যেকোনো একটি",\n'
+        '  "action": "উপরের ১২টির যেকোনো একটি",\n'
         '  "publish_target": "all, facebook, youtube, fb_photo অথবা fb_reel",\n'
         '  "aspect_ratio": "1:1, 16:9 অথবা 9:16 (উল্লেখ না থাকলে ও রিলসের ক্ষেত্রে 1:1, ইউটিউবের ক্ষেত্রে 16:9)",\n'
         '  "tz_iana": "IANA টাইমজোন যেমন America/New_York, Asia/Dhaka ইত্যাদি",\n'
@@ -1166,7 +1229,7 @@ def daily_scheduler_loop():
 
 
 # ==========================================
-# প্রিভিউ কার্ড (শুধু চাইলে বানাবে), PDF ও ওয়েবসাইট
+# প্রিভিউ কার্ড, ১০-স্লাইড ক্যারোজেল, PDF ও ওয়েবসাইট
 # ==========================================
 def create_bangla_preview_card(sample_image_bytes, user_instruction, output_path="preview_card_1x1.png"):
     ts = int(time.time())
@@ -1223,13 +1286,151 @@ def create_bangla_preview_card(sample_image_bytes, user_instruction, output_path
         free_memory_and_files(bg_path)
 
 
+def create_and_send_carousel_package(chat_id, topic, slide_count=10):
+    """AI দিয়ে ১০টি স্লাইডের কনটেন্ট ও প্রিভিউ কার্ড বানিয়ে টেলিগ্রামে প্রিভিউ ও Approve বাটন পাঠায়"""
+    with HEAVY_TASK_LOCK:
+        ts = int(time.time())
+        bg_path = f"carousel_bg_{ts}.png"
+        card_paths = []
+        file_ids = []
+
+        try:
+            send_telegram_message(chat_id, f"⏳ '{topic}' বিষয়ে {slide_count}টি প্রিভিউ কার্ড (ক্যারোজেল) ও ক্যাপশন তৈরি হচ্ছে...")
+
+            rules_str = "\n".join(BOT_MEMORY["instructions"]) if BOT_MEMORY["instructions"] else "কোনো বিশেষ নিয়ম নেই।"
+            prompt = (
+                f"বিষয়: {topic}\n"
+                f"পেজের নিয়মাবলি: {rules_str}\n\n"
+                f"এই বিষয়ের ওপর একটি আকর্ষণীয় Facebook ক্যারোজেল পোস্টের জন্য ঠিক {slide_count}টি স্লাইড এবং একটি মূল পোস্ট ক্যাপশন তৈরি করো।\n"
+                "শুধুমাত্র নিচের JSON ফরম্যাটে উত্তর দাও:\n"
+                "{\n"
+                '  "bg_prompt": "modern clean dark gradient background for social media carousel, english prompt, no text",\n'
+                '  "post_caption": "ফেসবুকের মূল পোস্টের আকর্ষণীয় বাংলা ক্যাপশন ও হ্যাশট্যাগ",\n'
+                '  "overlay_color": "#0F172A",\n'
+                '  "text_color": "#FFFFFF",\n'
+                '  "slides": [\n'
+                '    {"title": "স্লাইড ১ এর ছোট শিরোনাম", "body": "সংক্ষিপ্ত ও তথ্যবহুল বাংলা ব্যাখ্যা (২-৩ লাইন)"},\n'
+                f'    ... মোট {slide_count}টি স্লাইড\n'
+                "  ]\n"
+                "}"
+            )
+
+            raw = call_gemini([{"parts": [{"text": prompt}]}], fast_mode=True)
+            data = safe_parse_json(raw)
+            if not data or not data.get("slides"):
+                send_telegram_message(chat_id, "ক্যারোজেলের কনটেন্ট তৈরি করতে সমস্যা হয়েছে, আবার চেষ্টা করুন।")
+                return
+
+            slides = data["slides"][:slide_count]
+            post_caption = data.get("post_caption", f"{topic} সম্পর্কে গুরুত্বপূর্ণ তথ্য!")
+            ov_hex = str(data.get("overlay_color", "#0F172A")).lstrip("#")
+            if len(ov_hex) != 6:
+                ov_hex = "0F172A"
+            r, g, b = tuple(int(ov_hex[i:i+2], 16) for i in (0, 2, 4))
+            text_color = data.get("text_color", "#FFFFFF")
+
+            # ১টি কমন ব্যাকগ্রাউন্ড তৈরি করে ১০টি কার্ডেই ব্যবহার করা (স্পিড ও র‍্যাম বাঁচানোর জন্য)
+            generate_clean_bg_image(data.get("bg_prompt", "modern minimal dark gradient background"), bg_path)
+
+            title_font = load_safe_font(FONT_PATH, 52)
+            body_font = load_safe_font(FONT_REGULAR_PATH, 36)
+            badge_font = load_safe_font(FONT_PATH, 30)
+
+            total = len(slides)
+            for idx, slide in enumerate(slides, start=1):
+                card_path = f"carousel_{ts}_{idx}.png"
+                with Image.open(bg_path).convert("RGBA") as base:
+                    overlay = Image.new("RGBA", base.size, (0, 0, 0, 0))
+                    draw_ov = ImageDraw.Draw(overlay)
+                    draw_ov.rounded_rectangle([(70, 110), (1010, 970)], radius=35, fill=(r, g, b, 210))
+                    img = Image.alpha_composite(base, overlay).convert("RGB")
+                    overlay.close()
+
+                draw = ImageDraw.Draw(img)
+                draw.text((120, 155), f"{idx} / {total}", font=badge_font, fill="#FACC15")
+
+                s_title = textwrap.fill(str(slide.get("title", "")), width=22)
+                s_body = textwrap.fill(str(slide.get("body", "")), width=32)
+
+                draw.multiline_text((120, 240), s_title, font=title_font, fill=text_color, spacing=16)
+                draw.multiline_text((120, 450), s_body, font=body_font, fill=text_color, spacing=18)
+
+                img.save(card_path, format="PNG", optimize=True)
+                img.close()
+                card_paths.append(card_path)
+
+                res = send_telegram_photo(chat_id, card_path, caption=f"স্লাইড {idx}/{total}: {slide.get('title', '')}")
+                if res and res.get("ok"):
+                    file_ids.append(res["result"]["photo"][-1]["file_id"])
+
+                gc.collect()
+
+            if not file_ids:
+                send_telegram_message(chat_id, "প্রিভিউ কার্ডগুলো টেলিগ্রামে পাঠানো যায়নি।")
+                return
+
+            draft_id = f"car_{ts}"
+            PENDING_DRAFTS[draft_id] = {
+                "type": "carousel",
+                "carousel_file_ids": file_ids,
+                "carousel_caption": post_caption
+            }
+
+            keyboard = {
+                "inline_keyboard": [
+                    [{"text": f"✅ {len(file_ids)}টি ছবি একসাথে Facebook-এ পোস্ট করো", "callback_data": f"approve_carousel_{draft_id}"}],
+                    [{"text": "❌ বাতিল করো", "callback_data": f"reject_{draft_id}"}]
+                ]
+            }
+            send_telegram_message(
+                chat_id,
+                f"📸 আপনার {len(file_ids)}টি প্রিভিউ কার্ড প্রস্তুত!\n\n📝 প্রস্তাবিত ক্যাপশন:\n{post_caption}",
+                reply_markup=keyboard
+            )
+        except Exception as e:
+            send_telegram_message(chat_id, f"ক্যারোজেল তৈরি করতে সমস্যা হয়েছে: {e}")
+        finally:
+            free_memory_and_files(bg_path, *card_paths)
+
+
+def publish_approved_carousel(chat_id, draft_id):
+    """অনুমোদিত ১০টি প্রিভিউ কার্ড টেলিগ্রাম থেকে ডাউনলোড করে একসাথে Facebook-এ পোস্ট করে"""
+    draft = PENDING_DRAFTS.get(draft_id)
+    if not draft or not draft.get("carousel_file_ids"):
+        send_telegram_message(chat_id, "এই ক্যারোজেল ড্রাফটটি পাওয়া যায়নি বা মেয়াদ শেষ হয়ে গেছে।")
+        return
+
+    file_ids = draft["carousel_file_ids"]
+    caption = draft.get("carousel_caption", "")
+    local_paths = []
+
+    try:
+        send_telegram_message(chat_id, f"🚀 {len(file_ids)}টি প্রিভিউ কার্ড একসাথে Facebook পেজে ক্যারোজেল হিসেবে পাবলিশ করা হচ্ছে...")
+        ts = int(time.time())
+        for idx, fid in enumerate(file_ids, start=1):
+            p = f"pub_car_{ts}_{idx}.png"
+            download_telegram_file(fid, p)
+            local_paths.append(p)
+
+        ok, msg = publish_facebook_carousel(local_paths, caption=caption)
+        icon = "✅" if ok else "❌"
+        send_telegram_message(chat_id, f"{icon} Facebook ক্যারোজেল রিপোর্ট: {msg}")
+        if ok:
+            PENDING_DRAFTS.pop(draft_id, None)
+    except Exception as e:
+        send_telegram_message(chat_id, f"ক্যারোজেল পাবলিশ করতে সমস্যা হয়েছে: {e}")
+    finally:
+        free_memory_and_files(*local_paths)
+
+
 def extract_pdf_style(pdf_path):
     doc = fitz.open(pdf_path)
     sample_text = ""
     dominant_color = (0.1, 0.1, 0.1)
     for page in doc[:2]:
         sample_text += page.get_text("text")[:1500]
-        for b in page.get("dict").get("blocks", []) if hasattr(page, "dict") else page.get_text("dict").get("blocks", []):
+        # Bug fixed: get_text("dict") used directly
+        for b in page.get_text("dict").get("blocks", []):
             for l in b.get("lines", []):
                 for s in l.get("spans", []):
                     c = s.get("color", 0)
@@ -1421,528 +1622,345 @@ def send_telegram_video(chat_id, video_path, caption=""):
         )
     return res.json() if res.status_code == 200 else None
 # ==========================================
-# স্মার্ট ইন্টেন্ট এক্সিকিউটর
+# ভারী কাজের মূল প্রসেসর (ক্লাস্টার-রেডি)
 # ==========================================
-def process_natural_command(chat_id, user_text):
-    try:
+def execute_heavy_task_locally(task_type, chat_id, payload, aspect_ratio="1:1"):
+    with HEAVY_TASK_LOCK:
+        ts = int(time.time())
+        temp_file = None
+        try:
+            if task_type == "daily_package":
+                build_and_send_daily_package(chat_id, payload if payload else None)
+            elif task_type == "create_image":
+                send_telegram_message(chat_id, f"⏳ {aspect_ratio} সাইজে আপনার ছবিটি তৈরি হচ্ছে...")
+                sizes = {"1:1": (1080, 1080), "16:9": (1280, 720), "9:16": (1080, 1920)}
+                w, h = sizes.get(aspect_ratio, (1080, 1080))
+                temp_file = f"custom_img_{ts}.png"
+                generate_image_by_size(payload, w, h, temp_file)
+                send_telegram_photo(chat_id, temp_file, caption=f"✅ আপনার {aspect_ratio} ছবি তৈরি হয়েছে!")
+            elif task_type == "create_video":
+                send_telegram_message(chat_id, f"⏳ {aspect_ratio} সাইজে আপনার ভিডিওটি রেন্ডার হচ্ছে, অনুগ্রহ করে একটু অপেক্ষা করুন...")
+                temp_file = f"custom_vid_{ts}.mp4"
+                generate_video_by_aspect(payload, aspect_ratio=aspect_ratio, title_text=payload[:45], use_main_photo=True, video_path=temp_file)
+                send_telegram_video(chat_id, temp_file, caption=f"✅ আপনার {aspect_ratio} ভিডিও তৈরি হয়েছে!")
+            elif task_type == "create_preview_card":
+                send_telegram_message(chat_id, "⏳ আপনার ১:১ বাংলা প্রিভিউ কার্ড তৈরি হচ্ছে...")
+                temp_file = f"standalone_card_{ts}.png"
+                create_bangla_preview_card(None, payload, temp_file)
+                send_telegram_photo(chat_id, temp_file, caption="✅ আপনার বাংলা প্রিভিউ কার্ড তৈরি হয়েছে!")
+            elif task_type == "create_carousel":
+                create_and_send_carousel_package(chat_id, payload or "গুরুত্বপূর্ণ তথ্য ও টিপস", slide_count=10)
+            elif task_type == "create_website":
+                send_telegram_message(chat_id, "🌐 বাস্তব তথ্য রিসার্চ করে ও কোড যাচাই করে সম্পূর্ণ ওয়েবসাইট প্যাকেজ তৈরি হচ্ছে...")
+                temp_file, preview_url, researched_info = generate_verified_website_package(payload)
+                caption_text = "✅ আপনার ক্লায়েন্ট-রেডি ওয়েবসাইট প্যাকেজ (ZIP) প্রস্তুত!"
+                if preview_url:
+                    caption_text += f"\n\n🔗 লাইভ প্রিভিউ লিংক:\n{preview_url}"
+                send_telegram_document(chat_id, temp_file, caption=caption_text)
+                if researched_info:
+                    send_telegram_message(chat_id, f"📋 ওয়েবসাইটে ব্যবহৃত যাচাইকৃত তথ্যের সারসংক্ষেপ:\n\n{researched_info[:1500]}")
+        except Exception as e:
+            send_telegram_message(chat_id, f"কাজটি করতে সমস্যা হয়েছে: {e}")
+        finally:
+            free_memory_and_files(temp_file)
+
+
+# ==========================================
+# টেলিগ্রাম মেসেজ, ভয়েস, ছবি, ডকুমেন্ট ও বাটন হ্যান্ডলার
+# ==========================================
+def process_telegram_text(chat_id, user_text):
+    """ভয়েস থেকে রূপান্তরিত লেখা বা সাধারণ টেক্সট মেসেজ উভয়ই এই একটি ফাংশন দিয়ে প্রসেস হবে"""
+    intent = analyze_user_intent(user_text, chat_id=chat_id)
+    action = intent.get("action", "general_task")
+    target = intent.get("publish_target", "all")
+    aspect_ratio = intent.get("aspect_ratio", "1:1")
+    clean_payload = intent.get("clean_payload", user_text)
+
+    if action == "publish_last_photo":
+        last_photo = LAST_USER_PHOTO.get(chat_id)
+        if last_photo and last_photo.get("file_id"):
+            threading.Thread(
+                target=post_saved_photo_to_facebook,
+                args=(chat_id, last_photo["file_id"], clean_payload),
+                daemon=True
+            ).start()
+        else:
+            send_telegram_message(chat_id, "সম্প্রতি কোনো ছবি পাওয়া যায়নি। অনুগ্রহ করে ছবিটি পাঠিয়ে বলুন 'এটা পোস্ট করো' অথবা ছবির ক্যাপশনেই লিখে দিন।")
+        return
+
+    if action == "publish_pending":
+        if not PENDING_DRAFTS:
+            send_telegram_message(chat_id, "এই মুহূর্তে পাবলিশ করার মতো কোনো পেন্ডিং ড্রাফট নেই। আপনি চাইলে এখনই নতুন কনটেন্ট বানাতে বলতে পারেন।")
+            return
+        latest_draft_id = list(PENDING_DRAFTS.keys())[-1]
+        threading.Thread(target=publish_approved_draft, args=(chat_id, latest_draft_id, target), daemon=True).start()
+        return
+
+    if action == "set_schedule":
+        tz_iana = intent.get("tz_iana") or "Asia/Dhaka"
+        hour_24 = intent.get("hour_24", 20)
+        minute = intent.get("minute", 0)
+        label = intent.get("human_time_label") or f"{tz_iana} {hour_24:02d}:{minute:02d}"
+
+        bd_hhmm = convert_foreign_time_to_bd(tz_iana, hour_24, minute)
+        BOT_MEMORY["post_time"] = bd_hhmm
+        BOT_MEMORY["timezone_note"] = label
+        sync_memory_to_channel(f"নতুন শিডিউল: {label} (বাংলাদেশ সময় {bd_hhmm})")
+        send_telegram_message(
+            chat_id,
+            f"✅ সময় সেট করা হয়েছে!\n\n"
+            f"🌍 আপনার দেওয়া সময়: {label}\n"
+            f"🇧🇩 বাংলাদেশ সময়: {bd_hhmm}\n\n"
+            "এখন থেকে প্রতিদিন এই সময়ে কনটেন্ট তৈরি করে আপনার অনুমোদনের জন্য পাঠানো হবে।"
+        )
+        return
+
+    if action == "teach_rule":
+        BOT_MEMORY["instructions"].append(user_text)
+        sync_memory_to_channel(f"নতুন নির্দেশনা: {user_text}")
+        send_telegram_message(chat_id, f"✅ আমি এটি মনে রেখেছি এবং চ্যানেলে স্থায়ীভাবে সেভ করেছি:\n\n\"{user_text}\"")
+        return
+
+    if action == "show_status":
+        rules = "\n".join([f"• {r}" for r in BOT_MEMORY["instructions"]]) if BOT_MEMORY["instructions"] else "কোনো নিয়ম শেখানো হয়নি।"
+        metrics = get_server_metrics()
+        fb_stat = "✅ কানেক্টেড" if (FB_PAGE_ID and FB_PAGE_ACCESS_TOKEN) else "❌ টোকেন বাকি"
+        yt_stat = "✅ কানেক্টেড" if (YOUTUBE_CLIENT_ID and YOUTUBE_CLIENT_SECRET and YOUTUBE_REFRESH_TOKEN) else "❌ টোকেন বাকি"
+        openrouter_stat = "✅ সক্রিয় (লেয়ার ২)" if OPENROUTER_API_KEY else "⚪ সেট করা নেই"
+        gemini_models_list = ", ".join(get_available_gemini_models()[:3])
+
+        send_telegram_message(
+            chat_id,
+            f"📊 আপনার স্মার্ট এজেন্টের স্ট্যাটাস ({SERVER_NAME})\n\n"
+            f"🤖 অটো-ডিসকভার্ড Google AI মডেল: {gemini_models_list}\n"
+            f"🌐 OpenRouter ব্যাকআপ: {openrouter_stat}\n"
+            f"🛡 লেয়ার ৩ (No-Key Free AI): ✅ সক্রিয়\n"
+            f"⏰ দৈনিক সময়: {BOT_MEMORY.get('post_time')} BD Time ({BOT_MEMORY.get('timezone_note')})\n"
+            f"📘 Facebook পেজ: {fb_stat}\n"
+            f"🎬 YouTube চ্যানেল: {yt_stat}\n"
+            f"🧠 ফ্রি র‍্যাম: {metrics['free_ram_mb']} MB | ফ্রি ডিস্ক: {metrics['free_disk_mb']} MB\n"
+            f"🌐 কানেক্টেড ওয়ার্কার সার্ভার: {len(WORKER_URLS)} টি\n\n"
+            f"📚 শেখানো নিয়মাবলি:\n{rules}"
+        )
+        return
+
+    if action in ("generate_now", "create_image", "create_video", "create_preview_card", "create_carousel", "create_website"):
+        mapped_task = "daily_package" if action == "generate_now" else action
+        if not dispatch_heavy_task_to_best_server(mapped_task, chat_id, clean_payload, aspect_ratio):
+            threading.Thread(
+                target=execute_heavy_task_locally,
+                args=(mapped_task, chat_id, clean_payload, aspect_ratio),
+                daemon=True
+            ).start()
+        return
+
+    rules_context = "\n".join(BOT_MEMORY["instructions"]) if BOT_MEMORY["instructions"] else "কোনো বিশেষ নিয়ম নেই।"
+    reply = call_gemini([{"parts": [{"text": f"ইউজারের শেখানো নিয়ম:\n{rules_context}\n\nইউজারের মেসেজ/কাজ: {user_text}"}]}], fast_mode=True)
+    send_telegram_message(chat_id, reply)
+
+
+def handle_telegram_update(update):
+    # বাটন ক্লিক (Inline Keyboard Callback) হ্যান্ডলিং
+    if "callback_query" in update:
+        cb = update["callback_query"]
+        cb_id = cb["id"]
+        data = cb.get("data", "")
+        chat_id = cb["message"]["chat"]["id"]
+
+        if not is_authorized_user(chat_id):
+            return
+
         HTTP.post(
-            f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendChatAction",
-            json={"chat_id": chat_id, "action": "typing"},
+            f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/answerCallbackQuery",
+            json={"callback_query_id": cb_id},
             timeout=(5, 10)
         )
-    except Exception:
-        pass
+
+        if data.startswith("approve_carousel_"):
+            draft_id = data.replace("approve_carousel_", "")
+            threading.Thread(target=publish_approved_carousel, args=(chat_id, draft_id), daemon=True).start()
+        elif data.startswith("approve_all_"):
+            draft_id = data.replace("approve_all_", "")
+            threading.Thread(target=publish_approved_draft, args=(chat_id, draft_id, "all"), daemon=True).start()
+        elif data.startswith("approve_fbphoto_"):
+            draft_id = data.replace("approve_fbphoto_", "")
+            threading.Thread(target=publish_approved_draft, args=(chat_id, draft_id, "fb_photo"), daemon=True).start()
+        elif data.startswith("approve_fbreel_"):
+            draft_id = data.replace("approve_fbreel_", "")
+            threading.Thread(target=publish_approved_draft, args=(chat_id, draft_id, "fb_reel"), daemon=True).start()
+        elif data.startswith("approve_fb_"):
+            draft_id = data.replace("approve_fb_", "")
+            threading.Thread(target=publish_approved_draft, args=(chat_id, draft_id, "facebook"), daemon=True).start()
+        elif data.startswith("approve_yt_"):
+            draft_id = data.replace("approve_yt_", "")
+            threading.Thread(target=publish_approved_draft, args=(chat_id, draft_id, "youtube"), daemon=True).start()
+        elif data.startswith("reject_"):
+            draft_id = data.replace("reject_", "")
+            PENDING_DRAFTS.pop(draft_id, None)
+            send_telegram_message(chat_id, "❌ আগের ড্রাফটটি বাতিল করা হয়েছে। আপনি চাইলে নতুন করে কনটেন্ট বানাতে বলতে পারেন।")
+        return
+
+    msg = update.get("message")
+    if not msg:
+        return
+
+    chat_id = msg["chat"]["id"]
+    if not is_authorized_user(chat_id):
+        send_telegram_message(chat_id, "দুঃখিত, এই প্রাইভেট এজেন্টটি শুধুমাত্র অনুমোদিত এডমিন ব্যবহার করতে পারবেন।")
+        return
+
+    text = msg.get("text", "").strip()
+    caption = msg.get("caption", "").strip()
 
     try:
-        intent = analyze_user_intent(user_text, chat_id=chat_id)
-        action = intent.get("action", "general_task")
-        payload = intent.get("clean_payload", user_text)
-        aspect_ratio = intent.get("aspect_ratio", "1:1")
-
-        lower_text = user_text.lower()
-        if any(w in lower_text for w in ["পোস্ট করো", "পোস্ট করে দাও", "post it", "post koro", "পাবলিশ করো"]):
-            last_photo = LAST_USER_PHOTO.get(chat_id)
-            if last_photo and (not PENDING_DRAFTS or last_photo["timestamp"] >= max(float(k) for k in PENDING_DRAFTS.keys())):
-                post_saved_photo_to_facebook(chat_id, last_photo["file_id"], user_text)
-                return
-
-        if action == "publish_last_photo":
-            last_photo = LAST_USER_PHOTO.get(chat_id)
-            if not last_photo:
-                send_telegram_message(chat_id, "পোস্ট করার জন্য সম্প্রতি কোনো ছবি পাওয়া যায়নি। আগে ছবিটি পাঠান।")
-                return
-            post_saved_photo_to_facebook(chat_id, last_photo["file_id"], payload or user_text)
-
-        elif action == "publish_pending":
-            if not PENDING_DRAFTS:
-                last_photo = LAST_USER_PHOTO.get(chat_id)
-                if last_photo:
-                    post_saved_photo_to_facebook(chat_id, last_photo["file_id"], payload or user_text)
+        # ০. ভয়েস মেসেজ হ্যান্ডলিং
+        if "voice" in msg:
+            voice_file_id = msg["voice"]["file_id"]
+            local_voice = f"voice_{int(time.time())}.ogg"
+            try:
+                send_telegram_message(chat_id, "🎙 আপনার ভয়েস মেসেজ শোনা হচ্ছে...")
+                voice_bytes = download_telegram_file(voice_file_id, local_voice)
+                transcribed_text = transcribe_telegram_voice(voice_bytes)
+                if not transcribed_text:
+                    send_telegram_message(chat_id, "দুঃখিত, ভয়েসটি স্পষ্টভাবে বোঝা যায়নি। অনুগ্রহ করে আবার বলুন বা লিখে পাঠান।")
                     return
-                send_telegram_message(chat_id, "এই মুহূর্তে পাবলিশ করার মতো কোনো পেন্ডিং ড্রাফট নেই। আগে ছবি পাঠান অথবা বলুন 'এখনই কনটেন্ট বানাও'।")
-                return
-            latest_draft_id = sorted(PENDING_DRAFTS.keys())[-1]
-            target = intent.get("publish_target", "all")
-            publish_approved_draft(chat_id, latest_draft_id, target=target)
-
-        elif action == "create_preview_card":
-            last_photo = LAST_USER_PHOTO.get(chat_id)
-            if not last_photo:
-                send_telegram_message(chat_id, "প্রিভিউ কার্ড বানাতে চাইলে আগে একটি স্যাম্পল ছবি পাঠান।")
-                return
-            ts = int(time.time())
-            local_sample = f"sample_card_{ts}.jpg"
-            out_card = f"preview_card_{ts}.png"
-            with HEAVY_TASK_LOCK:
-                try:
-                    send_telegram_message(chat_id, "🎨 আপনার নির্দেশ অনুযায়ী বাংলা প্রিভিউ কার্ড তৈরি হচ্ছে...")
-                    img_bytes = download_telegram_file(last_photo["file_id"], local_sample)
-                    create_bangla_preview_card(img_bytes, payload, out_card)
-                    send_telegram_photo(chat_id, out_card, caption="বাংলা প্রিভিউ কার্ড (1:1)")
-                finally:
-                    free_memory_and_files(local_sample, out_card)
-
-        elif action == "set_schedule":
-            tz_iana = intent.get("tz_iana", "Asia/Dhaka")
-            hour_24 = intent.get("hour_24", 20)
-            minute = intent.get("minute", 0)
-            label = intent.get("human_time_label", f"{hour_24}:{minute:02d}")
-
-            bd_time_str = convert_foreign_time_to_bd(tz_iana, hour_24, minute)
-            BOT_MEMORY["post_time"] = bd_time_str
-            BOT_MEMORY["timezone_note"] = f"{label} ({tz_iana})"
-            sync_memory_to_channel(f"সময় আপডেট: {label} -> বাংলাদেশ সময় {bd_time_str}")
-
-            send_telegram_message(
-                chat_id,
-                f"⏰ বুঝেছি! {label} অনুযায়ী আমি সময় সেট করে নিয়েছি।\n"
-                f"এখন থেকে প্রতিদিন বাংলাদেশ সময় {bd_time_str}-এ আপনার কাছে কনটেন্ট তৈরি হয়ে কনফার্মেশন আসবে।"
-            )
-
-        elif action == "teach_rule":
-            BOT_MEMORY["instructions"].append(payload)
-            sync_memory_to_channel(payload)
-            send_telegram_message(chat_id, f"🧠 স্থায়ীভাবে শিখে নিলাম এবং গোডাউনে সেভ করলাম:\n\"{payload}\"")
-
-        elif action == "generate_now":
-            if not dispatch_heavy_task_to_best_server("daily_package", chat_id, payload):
-                build_and_send_daily_package(chat_id, payload)
-
-        elif action == "create_image":
-            if not dispatch_heavy_task_to_best_server("create_image", chat_id, payload, aspect_ratio):
-                with HEAVY_TASK_LOCK:
-                    img_file = f"output_{int(time.time())}.png"
-                    try:
-                        send_telegram_message(chat_id, f"{aspect_ratio} ওয়াটারমার্ক-মুক্ত ছবি তৈরি হচ্ছে...")
-                        sizes = {"1:1": (1080, 1080), "16:9": (1280, 720), "9:16": (1080, 1920)}
-                        w, h = sizes.get(aspect_ratio, (1080, 1080))
-                        generate_image_by_size(payload, w, h, img_file)
-                        send_telegram_photo(chat_id, img_file, caption=f"{aspect_ratio} ওয়াটারমার্ক-মুক্ত ছবি")
-                    finally:
-                        free_memory_and_files(img_file)
-
-        elif action == "create_video":
-            if not dispatch_heavy_task_to_best_server("create_video", chat_id, payload, aspect_ratio):
-                with HEAVY_TASK_LOCK:
-                    vid_file = f"vid_{int(time.time())}.mp4"
-                    try:
-                        send_telegram_message(chat_id, f"{aspect_ratio} ওয়াটারমার্ক-মুক্ত ভিডিও/রিলস তৈরি হচ্ছে...")
-                        generate_video_by_aspect(payload, aspect_ratio, video_path=vid_file)
-                        send_telegram_video(chat_id, vid_file, caption=f"{aspect_ratio} ভিডিও")
-                    finally:
-                        free_memory_and_files(vid_file)
-
-        elif action == "create_website":
-            zip_file = None
-            try:
-                send_telegram_message(chat_id, "🌐 ইন্টারনেট থেকে তথ্য খুঁজে ওয়েবসাইট, লাইভ প্রিভিউ ও ক্লায়েন্ট হ্যান্ডওভার ZIP প্যাকেজ তৈরি হচ্ছে...")
-                zip_file, preview_url, researched = generate_verified_website_package(payload)
-                preview_line = f"🔗 লাইভ প্রিভিউ দেখতে ক্লিক করুন:\n{preview_url}\n\n" if preview_url else "ℹ️ সার্ভারে APP_URL সেট করা থাকলে এখানে লাইভ প্রিভিউ লিংকও পাবেন।\n\n"
-                send_telegram_document(
-                    chat_id,
-                    zip_file,
-                    caption=f"✅ ওয়েবসাইট ও ক্লায়েন্ট হ্যান্ডওভার প্যাকেজ প্রস্তুত!\n\n{preview_line}ভেতরে আছে: index.html, netlify.toml ও CLIENT_HANDOFF_GUIDE.txt"
-                )
+                send_telegram_message(chat_id, f"📝 যা শুনলাম: \"{transcribed_text}\"")
+                process_telegram_text(chat_id, transcribed_text)
+            except Exception as ve:
+                send_telegram_message(chat_id, f"ভয়েস প্রসেস করতে সমস্যা হয়েছে: {ve}")
             finally:
-                free_memory_and_files(zip_file)
+                free_memory_and_files(local_voice)
+            return
 
-        elif action == "show_status":
-            t_bd = BOT_MEMORY.get("post_time", DEFAULT_POST_TIME)
-            t_note = BOT_MEMORY.get("timezone_note", "Bangladesh Time")
-            rules_txt = "\n".join([f"{i+1}. {r}" for i, r in enumerate(BOT_MEMORY["instructions"])]) if BOT_MEMORY["instructions"] else "কোনো বিশেষ নিয়ম এখনো সেভ নেই।"
-            has_photo = "হ্যাঁ (সেভ করা আছে)" if BOT_MEMORY.get("main_photo_file_id") else "না (এখনো দেওয়া হয়নি)"
-            metrics = get_server_metrics()
-            active_models = DYNAMIC_MODEL_CACHE["models"][:3] if DYNAMIC_MODEL_CACHE["models"] else ["Auto-Discovering..."]
-            fb_status = "✅ চালু (Direct Graph API)" if (FB_PAGE_ID and FB_PAGE_ACCESS_TOKEN) else "⏳ টোকেন বাকি"
-            yt_status = "✅ চালু" if (YOUTUBE_CLIENT_ID and YOUTUBE_CLIENT_SECRET and YOUTUBE_REFRESH_TOKEN) else "⏳ টোকেন বাকি"
+        # ১. ছবি হ্যান্ডলিং
+        if "photo" in msg:
+            file_id = msg["photo"][-1]["file_id"]
+            LAST_USER_PHOTO[chat_id] = {"file_id": file_id, "caption": caption, "timestamp": time.time()}
+            cap_lower = caption.lower()
 
-            send_telegram_message(
-                chat_id,
-                f"📊 বর্তমান বট ও সার্ভার স্ট্যাটাস:\n\n"
-                f"🖥 সক্রিয় সার্ভার: {SERVER_NAME} ({SERVER_ROLE})\n"
-                f"🧠 ফ্রি র‍্যাম: ~{metrics['free_ram_mb']} MB | ডিস্ক: ~{metrics['free_disk_mb']} MB\n"
-                f"🤖 অটো-মডেল: {', '.join(active_models)}\n"
-                f"📘 Facebook পেজ: {fb_status} (রিলস রেশিও: 1:1)\n"
-                f"🎬 YouTube চ্যানেল: {yt_status}\n"
-                f"🟢 চালু হয়েছে: {START_TIME} (BD)\n"
-                f"⏰ শিডিউল: প্রতিদিন বাংলাদেশ সময় {t_bd} ({t_note})\n"
-                f"🖼 পেজের মেইন ছবি: {has_photo}\n"
-                f"📝 পেন্ডিং ড্রাফট: {len(PENDING_DRAFTS)} টি\n\n"
-                f"📚 শেখানো নিয়মাবলি:\n{rules_txt}"
-            )
+            if any(k in cap_lower for k in ["মেইন ছবি", "main photo", "প্রোফাইল ছবি", "লোগো", "logo", "সেভ"]):
+                BOT_MEMORY["main_photo_file_id"] = file_id
+                sync_memory_to_channel("নতুন মেইন ছবি/লোগো আপডেট করা হয়েছে।")
+                archive_file_to_channel(file_id, "photo", "USER MAIN PHOTO")
+                send_telegram_message(chat_id, "✅ আপনার মেইন ছবিটি স্থায়ীভাবে সেভ হয়েছে! এখন থেকে YouTube ও Facebook কনটেন্টে এটি ব্যবহৃত হবে।")
+                return
 
-        else:
-            learned_context = "\n".join(BOT_MEMORY["instructions"]) if BOT_MEMORY["instructions"] else "কোনো বিশেষ নির্দেশনা নেই।"
-            dynamic_sys = (
-                "তুমি ইউজারের অত্যন্ত দক্ষ পার্সোনাল AI এজেন্ট ও কনটেন্ট ম্যানেজার। "
-                f"ইউজারের শেখানো স্থায়ী নিয়মাবলি:\n{learned_context}\n"
-                "ইউজার যে নতুন কাজটি করতে বলেছেন বা প্রশ্ন করেছেন তা দ্রুত, পরিপূর্ণ ও নির্ভুলভাবে উত্তর দাও।"
-            )
-            reply = call_gemini([{"parts": [{"text": user_text}]}], system_instruction=dynamic_sys, fast_mode=True)
-            send_telegram_message(chat_id, reply)
-
-    except Exception as e:
-        send_telegram_message(chat_id, f"কাজটি প্রসেস করতে গিয়ে সমস্যা হয়েছে: {str(e)}")
-
-
-def handle_voice_message(chat_id, voice_id):
-    local_voice = f"user_voice_{int(time.time())}.ogg"
-    send_telegram_message(chat_id, "🎙 আপনার ভয়েস মেসেজটি শুনছি...")
-    try:
-        voice_bytes = download_telegram_file(voice_id, local_voice)
-        spoken_text = transcribe_telegram_voice(voice_bytes)
-        send_telegram_message(chat_id, f"🗣 আপনি বলেছেন: \"{spoken_text}\"")
-        process_natural_command(chat_id, spoken_text)
-    except Exception as e:
-        send_telegram_message(chat_id, f"ভয়েস মেসেজ বুঝতে সমস্যা হয়েছে: {str(e)}")
-    finally:
-        free_memory_and_files(local_voice)
-
-
-def handle_photo_message(chat_id, file_id, caption):
-    LAST_USER_PHOTO[chat_id] = {
-        "file_id": file_id,
-        "caption": caption,
-        "timestamp": time.time()
-    }
-    cap_lower = (caption or "").lower()
-
-    try:
-        if any(k in cap_lower for k in ["মেইন ছবি", "main photo", "পেইজের ছবি", "পেজের ছবি"]):
-            BOT_MEMORY["main_photo_file_id"] = file_id
-            archive_file_to_channel(file_id, "photo", "পেজের মেইন ছবি (Main Avatar)")
-            sync_memory_to_channel("পেজের মেইন ছবি আপডেট করা হয়েছে।")
-            send_telegram_message(chat_id, "✅ আপনার পেজের মেইন ছবিটি স্থায়ীভাবে সেভ করা হয়েছে!")
-
-        elif any(k in cap_lower for k in ["post", "পোস্ট", "publish", "পাবলিশ", "আপলোড", "upload", "caption", "ক্যাপশন", "ফেসবুক", "fb", "পেজে"]):
-            post_saved_photo_to_facebook(chat_id, file_id, caption)
-
-        elif any(k in cap_lower for k in ["প্রিভিউ কার্ড", "preview card", "কার্ড বানাও", "কার্ড তৈরি"]):
-            ts = int(time.time())
-            local_sample = f"sample_card_{ts}.jpg"
-            out_card = f"preview_card_{ts}.png"
-            with HEAVY_TASK_LOCK:
+            if any(k in cap_lower for k in ["প্রিভিউ কার্ড", "preview card", "কার্ড বানাও", "স্যাম্পল"]):
+                local_in = f"sample_card_{int(time.time())}.jpg"
+                local_out = f"result_card_{int(time.time())}.png"
                 try:
-                    archive_file_to_channel(file_id, "photo", caption)
-                    send_telegram_message(chat_id, "🎨 বাংলা প্রিভিউ কার্ড তৈরি হচ্ছে...")
-                    img_bytes = download_telegram_file(file_id, local_sample)
-                    create_bangla_preview_card(img_bytes, caption, out_card)
-                    send_telegram_photo(chat_id, out_card, caption="বাংলা প্রিভিউ কার্ড (1:1)")
+                    send_telegram_message(chat_id, "⏳ আপনার স্যাম্পল ছবি দেখে ১:১ বাংলা প্রিভিউ কার্ড তৈরি হচ্ছে...")
+                    img_bytes = download_telegram_file(file_id, local_in)
+                    create_bangla_preview_card(img_bytes, caption or "আকর্ষণীয় বাংলা প্রিভিউ কার্ড", local_out)
+                    send_telegram_photo(chat_id, local_out, caption="✅ আপনার ১:১ বাংলা প্রিভিউ কার্ড তৈরি হয়েছে!")
                 finally:
-                    free_memory_and_files(local_sample, out_card)
+                    free_memory_and_files(local_in, local_out)
+                return
 
-        else:
-            keyboard = {
-                "inline_keyboard": [
-                    [{"text": "📘 Facebook-এ পোস্ট করো (অটো ক্যাপশন)", "callback_data": "photo_act_fbpost"}],
-                    [{"text": "🖼 পেজের মেইন ছবি সেভ করো", "callback_data": "photo_act_main"}],
-                    [{"text": "🎨 বাংলা প্রিভিউ কার্ড বানাও", "callback_data": "photo_act_card"}]
-                ]
-            }
+            if any(k in cap_lower for k in ["পোস্ট করো", "পোস্ট দাও", "ফেসবুকে দাও", "পাবলিশ", "post", "publish"]):
+                threading.Thread(target=post_saved_photo_to_facebook, args=(chat_id, file_id, caption), daemon=True).start()
+                return
+
+            b64_img = None
+            local_img = f"vision_in_{int(time.time())}.jpg"
+            try:
+                img_bytes = download_telegram_file(file_id, local_img)
+                b64_img = base64.b64encode(img_bytes).decode("utf-8")
+            finally:
+                free_memory_and_files(local_img)
+
+            prompt = caption if caption else "এই ছবিটি বিস্তারিত বিশ্লেষণ করে বাংলায় বলো।"
+            contents = [{"parts": [{"text": prompt}, {"inline_data": {"mime_type": "image/jpeg", "data": b64_img}}]}]
+            reply = call_gemini(contents, fast_mode=True)
+            send_telegram_message(chat_id, reply + "\n\n(💡 আপনি চাইলে এখন শুধু বলুন 'এটা পোস্ট করো', তাহলেই সরাসরি Facebook পেজে পোস্ট হয়ে যাবে!)")
+            return
+
+        # ২. ডকুমেন্ট / PDF হ্যান্ডলিং
+        if "document" in msg:
+            doc = msg["document"]
+            file_name = doc.get("file_name", "file")
+            file_id = doc["file_id"]
+            if file_name.lower().endswith(".pdf"):
+                local_pdf = f"in_{int(time.time())}.pdf"
+                out_pdf = f"out_{int(time.time())}.pdf"
+                try:
+                    archive_file_to_channel(file_id, "document", f"PDF: {file_name} | {caption}")
+                    download_telegram_file(file_id, local_pdf)
+                    if any(w in caption.lower() for w in ["বানাও", "তৈরি", "মতো", "pdf"]):
+                        send_telegram_message(chat_id, "⏳ স্যাম্পল PDF বিশ্লেষণ করে নতুন বাংলা PDF তৈরি হচ্ছে...")
+                        create_styled_bangla_pdf(local_pdf, caption, out_pdf)
+                        send_telegram_document(chat_id, out_pdf, caption="✅ আপনার বাংলা PDF তৈরি হয়েছে!")
+                    else:
+                        doc_obj = fitz.open(local_pdf)
+                        pdf_text = "".join(p.get_text() for p in doc_obj[:6])
+                        doc_obj.close()
+                        summary = call_gemini([{"parts": [{"text": f"এই PDF ডকুমেন্টের সারসংক্ষেপ বাংলায় দাও:\n{pdf_text[:3500]}"}]}], fast_mode=True)
+                        send_telegram_message(chat_id, f"📄 PDF বিশ্লেষণ:\n\n{summary}")
+                finally:
+                    free_memory_and_files(local_pdf, out_pdf)
+                return
+
+        # ৩. সাধারণ টেক্সট মেসেজ
+        if text == "/start":
             send_telegram_message(
                 chat_id,
-                "ছবিটি পেয়েছি! এটি দিয়ে কী করব বাটন চাপুন অথবা লিখে বলুন (যেমন: \"এটা পোস্ট করে দাও\"):",
-                reply_markup=keyboard
+                f"🚀 স্বাগতম! আপনার স্মার্ট AI এজেন্ট ({SERVER_NAME}) এখন সক্রিয়।\n\n"
+                "আপনি আমাকে লিখে অথবা 🎙 ভয়েস মেসেজে যেকোনো কাজ বলতে পারেন:\n"
+                "• ছবি পাঠিয়ে বলুন 'এটা পোস্ট করো' — সরাসরি Facebook পেজে পোস্ট হবে\n"
+                "• 'প্রযুক্তি নিয়ে ১০টি প্রিভিউ কার্ডের ক্যারোজেল বানাও' — ১০টি স্লাইড একসাথে Facebook-এ পোস্টের জন্য তৈরি হবে\n"
+                "• 'প্রতিদিন সকাল ৯টায় আমেরিকার সময় পোস্ট করো' — সময় অটো-কনভার্ট হবে\n"
+                "• 'এখনই কনটেন্ট বানাও' — YouTube (16:9), FB ছবি (1:1) ও FB রিলস (1:1) তৈরি হবে\n"
+                "• 'একটা ওয়েবসাইট বানাও ...' — লাইভ প্রিভিউ ও ZIP ফাইল তৈরি হবে\n"
+                "• যেকোনো স্ট্যাটাস বা শেখানো নিয়ম জানতে চাইলে শুধু জিজ্ঞেস করুন!"
             )
+            return
+
+        if text:
+            process_telegram_text(chat_id, text)
+
     except Exception as e:
-        send_telegram_message(chat_id, f"ছবি প্রসেস করতে সমস্যা হয়েছে: {str(e)}")
+        send_telegram_message(chat_id, f"একটি ত্রুটি হয়েছে: {str(e)}")
 
 
-def handle_document_message(chat_id, file_id, file_name, mime_type, caption):
-    ts = int(time.time())
-    local_pdf = f"sample_input_{ts}.pdf"
-    out_pdf = f"generated_bangla_{ts}.pdf"
-    try:
-        archive_file_to_channel(file_id, "document", f"{file_name} - {caption}")
-        BOT_MEMORY["saved_docs"].append(file_name)
-        sync_memory_to_channel(f"নতুন ডকুমেন্ট সেভ হয়েছে: {file_name}")
-
-        if "সেভ" in caption or "save" in caption.lower():
-            send_telegram_message(chat_id, f"✅ '{file_name}' ফাইলটি প্রাইভেট চ্যানেল গোডাউনে স্থায়ীভাবে সংরক্ষণ করা হয়েছে।")
-        elif mime_type == "application/pdf":
-            with HEAVY_TASK_LOCK:
-                prompt_inst = caption if caption else "এই PDF-এর স্টাইলে একটি নতুন বাংলা PDF তৈরি করো"
-                send_telegram_message(chat_id, "PDF-টি গোডাউনে সেভ হয়েছে এবং ওই স্টাইলে নতুন বাংলা PDF তৈরি হচ্ছে...")
-                download_telegram_file(file_id, local_pdf)
-                create_styled_bangla_pdf(local_pdf, prompt_inst, out_pdf)
-                send_telegram_document(chat_id, out_pdf, caption="আপনার দেওয়া স্টাইলে তৈরি নতুন বাংলা PDF")
-    except Exception as e:
-        send_telegram_message(chat_id, f"ফাইল প্রসেস করতে সমস্যা হয়েছে: {str(e)}")
-    finally:
-        free_memory_and_files(local_pdf, out_pdf)
-
-
-# ==========================================
-# মেইন টেলিগ্রাম পোলিং লুপ
-# ==========================================
-def telegram_polling():
-    if SERVER_ROLE == "WORKER":
-        print(f"[{SERVER_NAME}] WORKER মোডে চালু হয়েছে।")
-        return
-
-    if not TELEGRAM_TOKEN:
-        print("ত্রুটি: TELEGRAM_TOKEN পাওয়া যায়নি!")
-        return
-
-    if SERVER_ROLE == "BACKUP":
-        while True:
-            try:
-                test_res = HTTP.get(f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/getUpdates", params={"timeout": 5}, timeout=(10, 15)).json()
-                if test_res.get("ok"):
-                    break
-            except Exception:
-                pass
-            time.sleep(20)
-
-    load_memory_from_channel()
-    try:
-        HTTP.get(f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/deleteWebhook", timeout=(10, 15))
-    except Exception:
-        pass
-
-    offset = None
-    print(f"[{SERVER_NAME}] টেলিগ্রাম স্মার্ট এজেন্ট সক্রিয় হয়েছে!")
-
-    while True:
+def setup_telegram_webhook():
+    if TELEGRAM_TOKEN and SELF_URL:
+        webhook_url = f"{SELF_URL.rstrip('/')}/telegram/{TELEGRAM_TOKEN}"
         try:
-            url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/getUpdates"
-            response = HTTP.get(url, params={"timeout": 25, "offset": offset}, timeout=(10, 35)).json()
-
-            if not response.get("ok"):
-                if response.get("error_code") == 409:
-                    time.sleep(15)
-                continue
-
-            for update in response.get("result", []):
-                offset = update["update_id"] + 1
-
-                if "callback_query" in update:
-                    cb = update["callback_query"]
-                    cb_id = cb["id"]
-                    chat_id = cb["message"]["chat"]["id"]
-                    if not is_authorized_user(chat_id):
-                        continue
-                    data = cb.get("data", "")
-
-                    try:
-                        HTTP.post(f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/answerCallbackQuery", json={"callback_query_id": cb_id}, timeout=(5, 10))
-                    except Exception:
-                        pass
-
-                    if data == "photo_act_fbpost":
-                        last_photo = LAST_USER_PHOTO.get(chat_id)
-                        if last_photo:
-                            threading.Thread(target=post_saved_photo_to_facebook, args=(chat_id, last_photo["file_id"], last_photo.get("caption", "")), daemon=True).start()
-                        else:
-                            send_telegram_message(chat_id, "ছবিটি আর মেমোরিতে নেই। দয়া করে আবার পাঠান।")
-
-                    elif data == "photo_act_main":
-                        last_photo = LAST_USER_PHOTO.get(chat_id)
-                        if last_photo:
-                            BOT_MEMORY["main_photo_file_id"] = last_photo["file_id"]
-                            archive_file_to_channel(last_photo["file_id"], "photo", "পেজের মেইন ছবি (Main Avatar)")
-                            sync_memory_to_channel("পেজের মেইন ছবি আপডেট করা হয়েছে।")
-                            send_telegram_message(chat_id, "✅ পেজের মেইন ছবি হিসেবে স্থায়ীভাবে সেভ করা হয়েছে!")
-
-                    elif data == "photo_act_card":
-                        last_photo = LAST_USER_PHOTO.get(chat_id)
-                        if last_photo:
-                            def run_card():
-                                ts = int(time.time())
-                                local_s = f"sample_card_{ts}.jpg"
-                                out_c = f"preview_card_{ts}.png"
-                                with HEAVY_TASK_LOCK:
-                                    try:
-                                        send_telegram_message(chat_id, "🎨 বাংলা প্রিভিউ কার্ড তৈরি হচ্ছে...")
-                                        img_bytes = download_telegram_file(last_photo["file_id"], local_s)
-                                        create_bangla_preview_card(img_bytes, last_photo.get("caption") or "আকর্ষণীয় বাংলা প্রিভিউ কার্ড", out_c)
-                                        send_telegram_photo(chat_id, out_c, caption="বাংলা প্রিভিউ কার্ড (1:1)")
-                                    finally:
-                                        free_memory_and_files(local_s, out_c)
-                            threading.Thread(target=run_card, daemon=True).start()
-
-                    elif data.startswith("approve_all_"):
-                        draft_id = data.replace("approve_all_", "", 1)
-                        threading.Thread(target=publish_approved_draft, args=(chat_id, draft_id, "all"), daemon=True).start()
-                    elif data.startswith("approve_fbphoto_"):
-                        draft_id = data.replace("approve_fbphoto_", "", 1)
-                        threading.Thread(target=publish_approved_draft, args=(chat_id, draft_id, "fb_photo"), daemon=True).start()
-                    elif data.startswith("approve_fbreel_"):
-                        draft_id = data.replace("approve_fbreel_", "", 1)
-                        threading.Thread(target=publish_approved_draft, args=(chat_id, draft_id, "fb_reel"), daemon=True).start()
-                    elif data.startswith("approve_yt_"):
-                        draft_id = data.replace("approve_yt_", "", 1)
-                        threading.Thread(target=publish_approved_draft, args=(chat_id, draft_id, "youtube"), daemon=True).start()
-                    elif data.startswith("reject_"):
-                        draft_id = data.split("_", 1)[1]
-                        PENDING_DRAFTS.pop(draft_id, None)
-                        send_telegram_message(chat_id, "🔄 ঠিক আছে! আগের ডিজাইন বাদ দিয়ে নতুন করে তৈরি করছি...")
-                        if not dispatch_heavy_task_to_best_server("daily_package", chat_id, ""):
-                            threading.Thread(target=build_and_send_daily_package, args=(chat_id,), daemon=True).start()
-                    continue
-
-                message = update.get("message")
-                if not message:
-                    continue
-
-                chat_id = message["chat"]["id"]
-                if not is_authorized_user(chat_id):
-                    send_telegram_message(chat_id, "দুঃখিত, এই বটটি শুধুমাত্র অ্যাডমিনের জন্য সংরক্ষিত।")
-                    continue
-
-                if "voice" in message:
-                    voice_id = message["voice"]["file_id"]
-                    threading.Thread(target=handle_voice_message, args=(chat_id, voice_id), daemon=True).start()
-                    continue
-
-                if "photo" in message:
-                    caption = message.get("caption", "").strip()
-                    file_id = message["photo"][-1]["file_id"]
-                    threading.Thread(target=handle_photo_message, args=(chat_id, file_id, caption), daemon=True).start()
-                    continue
-
-                if "document" in message:
-                    doc = message["document"]
-                    file_id = doc["file_id"]
-                    file_name = doc.get("file_name", "document.pdf")
-                    mime_type = doc.get("mime_type", "")
-                    caption = message.get("caption", "").strip()
-                    threading.Thread(target=handle_document_message, args=(chat_id, file_id, file_name, mime_type, caption), daemon=True).start()
-                    continue
-
-                if "text" not in message:
-                    continue
-
-                user_text = message["text"].strip()
-
-                if user_text == "/start":
-                    welcome = (
-                        f"আসসালামু আলাইকুম! আমি আপনার স্মার্ট AI ম্যানেজার ({SERVER_NAME})।\n\n"
-                        "• যেকোনো ছবি পোস্ট করতে: ছবি পাঠিয়ে বাটন চাপুন অথবা পরে লিখুন \"এটা পোস্ট করে দাও\"\n"
-                        "• এখনই কনটেন্ট বানাতে: \"এখনই আজকের কনটেন্ট বানিয়ে দেখাও\" (YouTube 16:9 + FB ছবি 1:1 + FB রিলস 1:1 আলাদা ক্যাপশনসহ)\n"
-                        "• ওয়েবসাইট বানাতে: \"[প্রতিষ্ঠানের নাম ও ঠিকানা] এর জন্য ওয়েবসাইট বানাও\"\n"
-                        "• প্রিভিউ কার্ড বানাতে: ছবি পাঠিয়ে লিখুন \"প্রিভিউ কার্ড বানাও\"\n"
-                        "• স্ট্যাটাস দেখতে: \"বর্তমান স্ট্যাটাস দেখাও\""
-                    )
-                    send_telegram_message(chat_id, welcome)
-                else:
-                    threading.Thread(target=process_natural_command, args=(chat_id, user_text), daemon=True).start()
-
+            res = HTTP.get(f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/setWebhook?url={webhook_url}", timeout=(10, 20)).json()
+            print(f"টেলিগ্রাম ওয়েবহুক সেটআপ ({webhook_url}):", res)
         except Exception as e:
-            print(f"Polling ত্রুটি: {e}")
-            time.sleep(3)
+            print("ওয়েবহুক সেটআপ ত্রুটি:", e)
 
 
 # ==========================================
-# ২৪/৭ সার্ভার সচল রাখার Keep-Alive সিস্টেম
+# Flask ওয়েব রুটস
 # ==========================================
-def keep_alive_self_ping():
-    while True:
-        time.sleep(600)
-        if SELF_URL:
-            try:
-                HTTP.get(f"{SELF_URL.rstrip('/')}/ping", timeout=(10, 15))
-            except Exception:
-                pass
+@app.route("/telegram/<token>", methods=["POST"])
+def telegram_webhook(token):
+    if token != TELEGRAM_TOKEN:
+        return "Forbidden", 403
+    update = request.get_json(silent=True) or {}
+    threading.Thread(target=handle_telegram_update, args=(update,), daemon=True).start()
+    return "OK", 200
 
 
-# ব্যাকগ্রাউন্ড থ্রেড চালু (Render/Gunicorn-এ অবশ্যই --workers 1 রাখবেন)
-if os.environ.get("RUN_MAIN") != "false":
-    threading.Thread(target=background_model_cache_loop, daemon=True).start()
-    threading.Thread(target=telegram_polling, daemon=True).start()
-    if SERVER_ROLE != "WORKER":
-        threading.Thread(target=daily_scheduler_loop, daemon=True).start()
-    threading.Thread(target=keep_alive_self_ping, daemon=True).start()
-
-
-# ==========================================
-# Flask ওয়েব, ফেসবুক ওয়েবহুক (/webhook) ও মাল্টি-সার্ভার রাউটসমূহ
-# ==========================================
-@app.route("/")
-def home():
-    return jsonify({
-        "status": "active",
-        "server": SERVER_NAME,
-        "role": SERVER_ROLE,
-        "facebook_ready": bool(FB_PAGE_ID and FB_PAGE_ACCESS_TOKEN),
-        "webhook_ready": True,
-        "youtube_ready": bool(YOUTUBE_CLIENT_ID and YOUTUBE_CLIENT_SECRET and YOUTUBE_REFRESH_TOKEN),
-        "fb_reel_ratio": "1:1",
-        "auto_models": DYNAMIC_MODEL_CACHE["models"],
-        "started_at_bd": START_TIME,
-        "scheduled_post_bd": BOT_MEMORY.get("post_time"),
-        "pending_drafts": len(PENDING_DRAFTS),
-        "website_previews": len(WEBSITE_PREVIEWS)
-    })
-
-
-@app.route("/webhook", methods=["GET", "POST"])
-def facebook_webhook():
-    # ১. মেটার ওয়েবহুক ভেরিফিকেশন (User এবং Page উভয়ের জন্য GET রিকোয়েস্ট)
-    if request.method == "GET":
-        mode = request.args.get("hub.mode")
-        token = request.args.get("hub.verify_token")
-        challenge = request.args.get("hub.challenge")
-
-        if mode and token:
-            if mode == "subscribe" and token == FB_VERIFY_TOKEN:
-                print("WEBHOOK_VERIFIED SUCCESSFULLY")
-                return challenge, 200
-            else:
-                return "Verification token mismatch", 403
-        return "Bad Request", 400
-
-    # ২. ফেসবুক পেজের নতুন মেসেজ ও কমেন্ট গ্রহণ (POST রিকোয়েস্ট)
-    if request.method == "POST":
-        data = request.get_json(silent=True) or {}
-        if data.get("object") in ["page", "user"]:
-            for entry in data.get("entry", []):
-                # নতুন ইনবক্স মেসেজ এলে
-                if "messaging" in entry:
-                    for event in entry["messaging"]:
-                        sender_id = event.get("sender", {}).get("id")
-                        message = event.get("message", {})
-                        text = message.get("text")
-                        if text and ADMIN_CHAT_ID:
-                            alert = f"📩 ফেসবুক পেজে নতুন মেসেজ!\nপ্রেরক ID: {sender_id}\nমেসেজ: {text}"
-                            threading.Thread(target=send_telegram_message, args=(ADMIN_CHAT_ID, alert), daemon=True).start()
-
-                # নতুন কমেন্ট বা পোস্ট আপডেট এলে
-                if "changes" in entry:
-                    for change in entry["changes"]:
-                        field = change.get("field")
-                        value = change.get("value", {})
-                        if field == "feed" and value.get("item") == "comment" and value.get("verb") == "add":
-                            sender_name = value.get("from", {}).get("name", "অজানা ইউজার")
-                            comment_text = value.get("message", "")
-                            if comment_text and ADMIN_CHAT_ID:
-                                alert = f"💬 ফেসবুক পেজে নতুন কমেন্ট!\nনাম: {sender_name}\nকমেন্ট: {comment_text}"
-                                threading.Thread(target=send_telegram_message, args=(ADMIN_CHAT_ID, alert), daemon=True).start()
-
-            return "EVENT_RECEIVED", 200
-        return "Not Found", 404
-
-
-@app.route("/preview/<site_id>")
+@app.route("/preview/<site_id>", methods=["GET"])
 def preview_website(site_id):
     site = WEBSITE_PREVIEWS.get(site_id)
     if not site:
-        return "এই ওয়েবসাইট প্রিভিউটির মেয়াদ শেষ হয়ে গেছে বা পাওয়া যায়নি।", 404
-    return Response(site["html"], mimetype="text/html; charset=utf-8")
-
-
-@app.route("/ping")
-def ping():
-    return "PONG - Server is awake 24/7!", 200
-
-
-@app.route("/health")
-def health():
-    return jsonify(get_server_metrics()), 200
+        return Response(
+            "<html><body style='font-family:sans-serif;text-align:center;padding:50px;'>"
+            "<h2>এই প্রিভিউ লিংকটির মেয়াদ শেষ হয়ে গেছে</h2>"
+            "<p>অনুগ্রহ করে টেলিগ্রাম থেকে ZIP ফাইলটি ডাউনলোড করুন অথবা নতুন করে জেনারেট করুন।</p>"
+            "</body></html>",
+            status=404,
+            mimetype="text/html"
+        )
+    return Response(site["html"], status=200, mimetype="text/html; charset=utf-8")
 
 
 @app.route("/execute", methods=["POST"])
-def execute_remote_task():
+def worker_execute():
     data = request.get_json(silent=True) or {}
     if data.get("secret") != WORKER_SECRET:
         return jsonify({"error": "Unauthorized"}), 403
@@ -1952,34 +1970,58 @@ def execute_remote_task():
     payload = data.get("payload", "")
     aspect_ratio = data.get("aspect_ratio", "1:1")
 
-    if task_type == "daily_package":
-        threading.Thread(target=build_and_send_daily_package, args=(chat_id, payload), daemon=True).start()
-    elif task_type == "create_video":
-        def run_vid():
-            with HEAVY_TASK_LOCK:
-                vid_file = f"vid_{int(time.time())}.mp4"
-                try:
-                    generate_video_by_aspect(payload, aspect_ratio, video_path=vid_file)
-                    send_telegram_video(chat_id, vid_file, caption=f"{aspect_ratio} ভিডিও (প্রসেস করেছে: {SERVER_NAME})")
-                finally:
-                    free_memory_and_files(vid_file)
-        threading.Thread(target=run_vid, daemon=True).start()
-    elif task_type == "create_image":
-        def run_img():
-            with HEAVY_TASK_LOCK:
-                img_file = f"img_{int(time.time())}.png"
-                try:
-                    sizes = {"1:1": (1080, 1080), "16:9": (1280, 720), "9:16": (1080, 1920)}
-                    w, h = sizes.get(aspect_ratio, (1080, 1080))
-                    generate_image_by_size(payload, w, h, img_file)
-                    send_telegram_photo(chat_id, img_file, caption=f"{aspect_ratio} ছবি (প্রসেস করেছে: {SERVER_NAME})")
-                finally:
-                    free_memory_and_files(img_file)
-        threading.Thread(target=run_img, daemon=True).start()
+    threading.Thread(
+        target=execute_heavy_task_locally,
+        args=(task_type, chat_id, payload, aspect_ratio),
+        daemon=True
+    ).start()
+    return jsonify({"status": "accepted", "server": SERVER_NAME}), 200
 
-    return jsonify({"status": "accepted", "worker": SERVER_NAME}), 200
 
+@app.route("/health", methods=["GET"])
+def health_check():
+    return jsonify(get_server_metrics()), 200
+
+
+@app.route("/webhook", methods=["GET", "POST"])
+def fb_webhook():
+    if request.method == "GET":
+        if request.args.get("hub.verify_token") == FB_VERIFY_TOKEN:
+            return request.args.get("hub.challenge", ""), 200
+        return "Forbidden", 403
+    return jsonify({"status": "EVENT_RECEIVED"}), 200
+
+
+@app.route("/", methods=["GET"])
+def home():
+    metrics = get_server_metrics()
+    return jsonify({
+        "status": "online",
+        "server": SERVER_NAME,
+        "role": SERVER_ROLE,
+        "auto_discovered_models": get_available_gemini_models(),
+        "openrouter_backup": bool(OPENROUTER_API_KEY),
+        "free_no_key_fallback": True,
+        "facebook_connected": bool(FB_PAGE_ID and FB_PAGE_ACCESS_TOKEN),
+        "youtube_connected": bool(YOUTUBE_CLIENT_ID and YOUTUBE_CLIENT_SECRET and YOUTUBE_REFRESH_TOKEN),
+        "post_time_bd": BOT_MEMORY.get("post_time"),
+        "free_ram_mb": metrics["free_ram_mb"],
+        "free_disk_mb": metrics["free_disk_mb"],
+        "uptime_since": START_TIME
+    })
+
+
+# ==========================================
+# স্টার্টআপ ইনিশিয়ালাইজেশন
+# ==========================================
+if SERVER_ROLE == "PRIMARY":
+    load_memory_from_channel()
+    setup_telegram_webhook()
+    threading.Thread(target=daily_scheduler_loop, daemon=True).start()
+
+threading.Thread(target=background_model_cache_loop, daemon=True).start()
 
 if __name__ == "__main__":
-    port = int(os.environ.get("PORT", 10000))
+    port = int(os.environ.get("PORT", 8080))
     app.run(host="0.0.0.0", port=port)
+
