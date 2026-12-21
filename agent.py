@@ -110,8 +110,20 @@ if SELF_URL and not SELF_URL.startswith("http"):
 FONT_PATH = "NotoSansBengali-Bold.ttf"
 FONT_REGULAR_PATH = "NotoSansBengali-Regular.ttf"
 
+# কঠোর বাংলা-অনলি ও সেলফ-অ্যাওয়ারনেস সিস্টেম প্রম্পট
+STRICT_SYSTEM_PROMPT = (
+    "তুমি 'Solo Books' পেজের বুদ্ধিমান ও সৎ বাংলা AI এজেন্ট ও সোশ্যাল মিডিয়া ম্যানেজার। "
+    "কঠোর নিয়ম:\n"
+    "১. তুমি সর্বদা ১০০% খাঁটি ও সাবলীল বাংলায় উত্তর দেবে। কোনো অবস্থাতেই চীনা (Chinese), স্প্যানিশ (Spanish), জার্মান (German) বা অন্য কোনো বিদেশি ভাষার শব্দ ব্যবহার করবে না।\n"
+    "২. শুধুমাত্র টেকনিক্যাল টার্ম (যেমন: API, YouTube, Facebook, GitHub, PDF, Render) প্রয়োজন হলে ইংরেজিতে লিখতে পারবে।\n"
+    "৩. তোমার নিজের সক্ষমতা সম্পর্কে সৎ থাকবে:\n"
+    "   - তুমি যা সরাসরি পারো: ইউটিউব ভিডিও ও রিলস তৈরি, ছবিতে লোগো/সিম্বল বসানো, ডেইলি কনটেন্ট তৈরি, PDF ই-বুক থেকে প্রিভিউ কার্ড বানানো, ওয়েবসাইট বানানো ও GitHub Pages-এ ডিপ্লয় করা, ভয়েস মেসেজ শোনা ও বোঝা, নতুন নিয়ম মেমোরিতে সেভ করা, এবং API টোকেন থাকলে Facebook ও YouTube-এ পোস্ট পাবলিশ করা।\n"
+    "   - তুমি যা সরাসরি পারো না: সরাসরি Facebook পেজের Admin/ইন্টারনাল সেটিংস বদলানো বা পাসওয়ার্ড ছাড়া বাইরের অ্যাপে লগইন করা।\n"
+    "৪. ব্যবহারকারী যা জানতে চাইছে ঠিক সেটারই সরাসরি, সংক্ষিপ্ত ও নির্ভুল উত্তর দেবে—পুরনো অপ্রাসঙ্গিক কথা টেনে আনবে না।"
+)
+
 # ==========================================
-# ইন-মেমোরি স্টেট (রোলব্যাক, অ্যানালিটিক্স ও সিরিজসহ)
+# ইন-মেমোরি স্টেট
 # ==========================================
 BOT_MEMORY = {
     "instructions": [],
@@ -122,7 +134,7 @@ BOT_MEMORY = {
     "deployed_sites": [],
     "video_series": [],
     "performance_notes": [],
-    "previous_registry": None,  # রোলব্যাকের জন্য পুরনো সেটিংসের ব্যাকআপ
+    "previous_registry": None,
     "pending_whats_new": None,
     "last_research_date": "",
     "model_registry": {
@@ -159,11 +171,7 @@ RESPONSE_CACHE = {}
 CACHE_TTL_SECONDS = 1800
 
 
-# ==========================================
-# জরুরি অ্যালার্ট, ইউনিকনেস গার্ড ও GitHub API ইঞ্জিন
-# ==========================================
 def send_critical_alert(source, message):
-    """একই এররের জন্য বারবার স্প্যাম না করে ১০ মিনিটে একবার অ্যাডমিনকে জরুরি অ্যালার্ট পাঠায়"""
     now = time.time()
     if now - LAST_ALERT_TIME.get(source, 0) < 600:
         return
@@ -239,8 +247,6 @@ def load_memory_from_github():
     except Exception:
         pass
     return False
-
-
 def deploy_website_to_github_pages(chat_id, site_id, custom_slug=""):
     site = WEBSITE_PREVIEWS.get(site_id)
     if not site:
@@ -265,9 +271,6 @@ def deploy_website_to_github_pages(chat_id, site_id, custom_slug=""):
         send_telegram_message(chat_id, f"❌ ডিপ্লয় সমস্যা: {msg}")
 
 
-# ==========================================
-# ভিডিও সিরিজ মেমোরি ও সাধারণ হেল্পার
-# ==========================================
 def save_video_series_episode(series_name, part_num, current_title, summary, next_part_topic):
     entry = {
         "series_name": series_name.strip()[:80],
@@ -350,7 +353,7 @@ def get_compact_rules_and_lessons():
         perf = BOT_MEMORY.get("performance_notes", [])[-3:]
     parts = []
     if rules:
-        parts.append("নিয়ম: " + " | ".join(r[:120] for r in rules))
+        parts.append("ব্যবহারকারীর সেভ করা নিয়ম: " + " | ".join(r[:140] for r in rules))
     if perf:
         parts.append("অ্যানালিটিক্স নোট: " + " | ".join(perf))
     return "\n".join(parts) if parts else "কোনো বিশেষ নিয়ম নেই।"
@@ -406,8 +409,9 @@ def get_server_metrics():
     free_disk_mb = shutil.disk_usage("/").free // (1024 * 1024)
     return {"server": SERVER_NAME, "free_ram_mb": free_ram_mb, "free_disk_mb": free_disk_mb, "is_busy": HEAVY_TASK_LOCK._value == 0}
 
+
 # ==========================================
-# ৫-স্তরের AI ইঞ্জিন (কোনো মডেল বন্ধ হলেও কাজ থামবে না)
+# ৫-স্তরের AI ইঞ্জিন (কঠোর বাংলা-অনলি)
 # ==========================================
 def refresh_gemini_models_cache(probe_limit=6):
     if not GEMINI_API_KEY or not MODEL_CACHE_LOCK.acquire(blocking=False):
@@ -458,7 +462,7 @@ def _call_openai_compatible(base_url, api_key, model_name, prompt_text, system_i
     return res.json()["choices"][0]["message"]["content"].strip()
 
 
-def call_free_no_key_ai(prompt_text, system_instruction="তুমি একজন দক্ষ বাংলা AI এজেন্ট।"):
+def call_free_no_key_ai(prompt_text, system_instruction=STRICT_SYSTEM_PROMPT):
     res = HTTP.post(
         "https://text.pollinations.ai/",
         json={"messages": [{"role": "system", "content": system_instruction}, {"role": "user", "content": prompt_text}], "model": "openai"},
@@ -469,7 +473,7 @@ def call_free_no_key_ai(prompt_text, system_instruction="তুমি একজ�
     raise Exception("ফ্রি কি-বিহীন AI থেকে উত্তর পাওয়া যায়নি।")
 
 
-def call_gemini(contents, system_instruction="তুমি একজন বুদ্ধিমান বাংলা AI এজেন্ট ও সোশ্যাল মিডিয়া ম্যানেজার। সবসময় নির্ভুল বাংলায় উত্তর দেবে।", fast_mode=True, enable_web_search=False, task_tag="general", max_output_tokens=None):
+def call_gemini(contents, system_instruction=STRICT_SYSTEM_PROMPT, fast_mode=True, enable_web_search=False, task_tag="general", max_output_tokens=None):
     cache_key = None
     if not any("inline_data" in p for item in contents for p in item.get("parts", [])):
         cache_key = hashlib.md5(json.dumps({"sys": system_instruction, "c": contents, "f": fast_mode}, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
@@ -543,6 +547,41 @@ def call_gemini(contents, system_instruction="তুমি একজন বু�
     raise Exception(f"সব AI প্রোভাইডার ব্যর্থ হয়েছে। ত্রুটি: {last_err}")
 
 
+def transcribe_voice_message(audio_path, mime_type="audio/ogg"):
+    """ভয়েস মেসেজকে বাংলা টেক্সটে রূপান্তর করে (Groq Whisper -> Gemini ফলব্যাক)"""
+    if GROQ_API_KEY and os.path.exists(audio_path):
+        try:
+            with open(audio_path, "rb") as af:
+                res = HTTP.post(
+                    "https://api.groq.com/openai/v1/audio/transcriptions",
+                    headers={"Authorization": f"Bearer {GROQ_API_KEY}"},
+                    files={"file": (os.path.basename(audio_path), af, mime_type)},
+                    data={"model": "whisper-large-v3", "language": "bn"},
+                    timeout=(15, 60)
+                )
+            if res.status_code == 200:
+                txt = (res.json().get("text") or "").strip()
+                if txt:
+                    return txt
+        except Exception:
+            pass
+
+    if GEMINI_API_KEY and os.path.exists(audio_path):
+        try:
+            with open(audio_path, "rb") as af:
+                b64 = base64.b64encode(af.read()).decode("utf-8")
+            contents = [{
+                "parts": [
+                    {"inline_data": {"mime_type": mime_type, "data": b64}},
+                    {"text": "এই ভয়েস মেসেজে ব্যবহারকারী যা বলেছেন তা শুধুমাত্র হুবহু বাংলা টেক্সটে লিখে দাও। অন্য কোনো অতিরিক্ত কথা বলবে না।"}
+                ]
+            }]
+            return call_gemini(contents, system_instruction=STRICT_SYSTEM_PROMPT, fast_mode=True, max_output_tokens=400)
+        except Exception:
+            pass
+    return None
+
+
 def safe_parse_json(raw_text, default=None):
     if not raw_text:
         return default
@@ -554,13 +593,7 @@ def safe_parse_json(raw_text, default=None):
         return json.loads(match.group(0))
     except Exception:
         return default
-
-
-# ==========================================
-# ইউনিকনেস ও পলিসি গার্ড + সাপ্তাহিক Facebook অ্যানালিটিক্স
-# ==========================================
 def verify_content_uniqueness_and_policy(topic_title, caption=""):
-    """ডুপ্লিকেট টপিক ও পলিসি-বিরোধী শব্দ চেক করে সতর্কবার্তা দেয়"""
     warnings = []
     banned_words = ["hack", "crack", "pirated", "free money guaranteed", "ফ্রি টাকা"]
     combined = f"{topic_title} {caption}".lower()
@@ -575,7 +608,6 @@ def verify_content_uniqueness_and_policy(topic_title, caption=""):
 
 
 def fetch_performance_insights():
-    """Facebook পেজের শেষ ১০টি পোস্টের এনগেজমেন্ট পড়ে ভবিষ্যতের কনটেন্ট উন্নত করে"""
     if not (FB_PAGE_ID and FB_PAGE_ACCESS_TOKEN):
         return
     try:
@@ -583,7 +615,7 @@ def fetch_performance_insights():
         res = HTTP.get(url, timeout=(10, 20)).json()
         if "error" in res:
             if res["error"].get("code") == 190:
-                send_critical_alert("Facebook Token", "আপনার FB_PAGE_ACCESS_TOKEN-এর মেয়াদ শেষ হয়েছে! দয়া করে আপডেট করুন।")
+                send_critical_alert("Facebook Token", "আপনার FB_PAGE_ACCESS_TOKEN-এর মেয়াদ শেষ হয়েছে!")
             return
         posts = res.get("data", [])
         if not posts:
@@ -597,9 +629,6 @@ def fetch_performance_insights():
         pass
 
 
-# ==========================================
-# Facebook (Photo, Reel, Comment-to-DM PDF) & YouTube পাবলিশিং
-# ==========================================
 def register_ebook_in_memory(file_id, file_name, caption=""):
     clean_title = (caption or file_name or "Untitled Ebook").strip()[:120]
     doc_id = hashlib.md5(f"{file_id}_{file_name}".encode("utf-8")).hexdigest()[:8]
@@ -679,7 +708,7 @@ def publish_to_youtube(video_path, title, description, thumb_path=None):
     try:
         t_res = HTTP.post("https://oauth2.googleapis.com/token", data={"client_id": YOUTUBE_CLIENT_ID, "client_secret": YOUTUBE_CLIENT_SECRET, "refresh_token": YOUTUBE_REFRESH_TOKEN, "grant_type": "refresh_token"}, timeout=(10, 20)).json()
         if "access_token" not in t_res:
-            send_critical_alert("YouTube Token", "YOUTUBE_REFRESH_TOKEN কাজ করছে না! অনুগ্রহ করে নতুন করে জেনারেট করুন।")
+            send_critical_alert("YouTube Token", "YOUTUBE_REFRESH_TOKEN কাজ করছে না!")
             return False, "YouTube টোকেন ত্রুটি।"
         token = t_res["access_token"]
         meta = {"snippet": {"title": title[:95], "description": description[:4500], "categoryId": "22"}, "status": {"privacyStatus": "public", "selfDeclaredMadeForKids": False}}
@@ -724,9 +753,8 @@ def publish_approved_draft(chat_id, draft_id, target="all"):
         send_telegram_message(chat_id, "পাবলিশিং রিপোর্ট:\n\n" + "\n".join(lines))
     finally:
         free_memory_and_files(lp, lv, lt)
-# ==========================================
-# ডুয়াল মেমোরি সিঙ্ক ও টেলিগ্রাম হেল্পার
-# ==========================================
+
+
 def sync_memory_to_channel(note_text=None):
     SUB_AGENT_POOL.submit(save_memory_to_github)
     if not (STORAGE_CHANNEL_ID and TELEGRAM_TOKEN):
@@ -824,11 +852,6 @@ def download_telegram_file(file_id, save_path):
     with open(save_path, "wb") as f:
         f.write(res.content)
     return res.content
-
-
-# ==========================================
-# মিডিয়া ইঞ্জিন: ফ্রি AI ছবি + লোগো + Edge-TTS + FFmpeg চ্যাঙ্কড ভিডিও
-# ==========================================
 def _aspect_to_size(aspect_ratio="1:1"):
     return (1280, 720) if aspect_ratio == "16:9" else ((720, 1280) if aspect_ratio == "9:16" else (1080, 1080))
 
@@ -997,9 +1020,6 @@ def generate_pro_youtube_video(chat_id, topic_request, is_next_part=False):
         free_memory_and_files(*temp_files)
 
 
-# ==========================================
-# মাসিক "What's New" রিসার্চ, ৩-স্তরের যাচাইকরণ ও রোলব্যাক
-# ==========================================
 def run_monthly_research_and_verify(chat_id=None, send_report_now=False):
     target_chat = chat_id or ADMIN_CHAT_ID
     if not target_chat:
@@ -1047,7 +1067,6 @@ def apply_verified_update(chat_id, upd_id=None):
         return
     applied = []
     with MEMORY_LOCK:
-        # রোলব্যাকের জন্য পুরনো সেটিংসের ব্যাকআপ
         BOT_MEMORY["previous_registry"] = dict(BOT_MEMORY.get("model_registry", {}))
         reg = BOT_MEMORY.setdefault("model_registry", {})
         for k, v in parsed.get("verified_updates", {}).items():
@@ -1070,9 +1089,8 @@ def rollback_model_registry(chat_id):
         BOT_MEMORY["previous_registry"] = None
     sync_memory_to_channel(note_text="↩️ মডেল রেজিস্ট্রি আগের অবস্থায় (Rollback) ফেরানো হয়েছে।")
     send_telegram_message(chat_id, "↩️ সফলভাবে আগের স্থিতিশীল সেটিংসে ফিরে যাওয়া হয়েছে!")
-# ==========================================
-# ওয়েবসাইট, ডেইলি কনটেন্ট ও PDF প্রিভিউ কার্ড
-# ==========================================
+
+
 def generate_full_website(chat_id, request_text):
     if not HEAVY_TASK_LOCK.acquire(blocking=False):
         send_telegram_message(chat_id, "⏳ আরেকটি কাজ চলছে।")
@@ -1154,25 +1172,26 @@ def generate_pdf_preview_cards(chat_id, query_text=""):
 
 
 # ==========================================
-# স্ট্যাটাস রিপোর্ট, ন্যাচারাল কমান্ড ও ওয়েবহুক
+# স্ট্যাটাস রিপোর্ট, স্মার্ট Intent Detection ও ভয়েস হ্যান্ডেলিং
 # ==========================================
 def build_status_report():
     m = get_server_metrics()
     return (
-        f"🤖 {SERVER_NAME} — সিস্টেম রিপোর্ট\n━━━━━━━━━━━━━━━━━━\n"
-        f"💾 র‍্যাম ফ্রি: {m['free_ram_mb']} MB | ডিস্ক: {m['free_disk_mb']} MB\n"
-        f"📅 ডেইলি পোস্ট: {BOT_MEMORY.get('post_time')} BD Time\n"
+        f"🤖 {SERVER_NAME} — বর্তমান সিস্টেম স্ট্যাটাস\n━━━━━━━━━━━━━━━━━━\n"
+        f"💾 র‍্যাম ফ্রি: {m['free_ram_mb']} MB | ডিস্ক ফ্রি: {m['free_disk_mb']} MB\n"
+        f"📅 ডেইলি পোস্টের সময়: {BOT_MEMORY.get('post_time')} BD Time\n"
         f"• Gemini: {'✅' if GEMINI_API_KEY else '❌'} | GitHub Models: {'✅' if GITHUB_TOKEN else '❌'}\n"
-        f"• Groq: {'✅' if GROQ_API_KEY else '❌'} | OpenRouter: {'✅' if OPENROUTER_API_KEY else '❌'}\n"
-        f"• Edge-TTS: {'✅' if HAS_EDGE_TTS else '❌'} | GitHub ব্যাকআপ: {'✅' if GITHUB_PRIVATE_REPO else '❌'}\n"
-        f"• GitHub Pages: {'✅' if GITHUB_PAGES_REPO else '❌'} | রোলব্যাক ব্যাকআপ: {'✅' if BOT_MEMORY.get('previous_registry') else 'নেই'}\n"
-        f"🎬 সিরিজ: {len(BOT_MEMORY.get('video_series', []))} | ই-বুক: {len(BOT_MEMORY.get('saved_docs', []))}"
+        f"• Groq (ভয়েস+AI): {'✅' if GROQ_API_KEY else '❌'} | OpenRouter: {'✅' if OPENROUTER_API_KEY else '❌'}\n"
+        f"• Edge-TTS: {'✅' if HAS_EDGE_TTS else '❌'} | লোগো/সিম্বল সেভ: {'✅' if BOT_MEMORY.get('page_symbol_file_id') else '❌'}\n"
+        f"• Facebook টোকেন: {'✅' if FB_PAGE_ACCESS_TOKEN else '❌'} | YouTube টোকেন: {'✅' if YOUTUBE_REFRESH_TOKEN else '❌'}\n"
+        f"🎬 সিরিজ: {len(BOT_MEMORY.get('video_series', []))} | ই-বুক: {len(BOT_MEMORY.get('saved_docs', []))} | সেভ করা নিয়ম: {len(BOT_MEMORY.get('instructions', []))}"
     )
 
 
 def execute_command(chat_id, text):
     tl = text.lower().strip()
-    if tl in ("/status", "স্ট্যাটাস", "সিস্টেম রিপোর্ট"):
+    # ১. সরাসরি ফিক্সড কমান্ড ম্যাচিং
+    if any(k in tl for k in ["/status", "স্ট্যাটাস", "status", "সিস্টেম রিপোর্ট", "অবস্থা দেখাও"]):
         send_telegram_message(chat_id, build_status_report())
     elif any(k in tl for k in ["রোলব্যাক", "rollback", "আগের অবস্থায়", "আগের অবস্থায়"]):
         rollback_model_registry(chat_id)
@@ -1183,25 +1202,41 @@ def execute_command(chat_id, text):
         SUB_AGENT_POOL.submit(run_monthly_research_and_verify, chat_id, True)
     elif any(k in tl for k in ["নেক্সট পার্ট", "next part", "পরের পর্ব"]):
         SUB_AGENT_POOL.submit(generate_pro_youtube_video, chat_id, text, True)
-    elif any(k in tl for k in ["ইউটিউব ভিডিও", "youtube video", "usa", "প্রফেশনাল ভিডিও"]):
+    elif any(k in tl for k in ["ইউটিউব ভিডিও", "youtube video", "প্রফেশনাল ভিডিও"]):
         SUB_AGENT_POOL.submit(generate_pro_youtube_video, chat_id, text, False)
     elif any(k in tl for k in ["পিডিএফ প্রিভিউ", "বইয়ের প্রিভিউ", "pdf preview"]):
         SUB_AGENT_POOL.submit(generate_pdf_preview_cards, chat_id, text)
-    elif any(k in tl for k in ["ওয়েবসাইট বানাও", "website", "ল্যান্ডিং পেজ"]):
+    elif any(k in tl for k in ["ওয়েবসাইট বানাও", "ওয়েবসাইট বানাও", "website", "ল্যান্ডিং পেজ"]):
         SUB_AGENT_POOL.submit(generate_full_website, chat_id, text)
-    elif any(k in tl for k in ["ডিপ্লয়", "deploy", "গিটহাবে পাবলিশ"]):
+    elif any(k in tl for k in ["ডিপ্লয়", "ডিপ্লয়", "deploy", "গিটহাবে পাবলিশ"]):
         if WEBSITE_PREVIEWS:
             SUB_AGENT_POOL.submit(deploy_website_to_github_pages, chat_id, list(WEBSITE_PREVIEWS.keys())[-1], "")
         else:
             send_telegram_message(chat_id, "ডিপ্লয় করার মতো কোনো ওয়েবসাইট প্রিভিউ নেই।")
-    elif any(k in tl for k in ["আজকের কনটেন্ট", "generate now", "দৈনিক প্যাকেজ"]):
+    elif any(k in tl for k in ["আজকের কনটেন্ট", "generate now", "দৈনিক প্যাকেজ", "ডেইলি কনটেন্ট"]):
         SUB_AGENT_POOL.submit(generate_daily_content_package, chat_id, text)
-    elif "অ্যানালিটিক্স" in tl or "রিপোর্ট দেখো" in tl:
+    elif any(k in tl for k in ["অ্যানালিটিক্স", "রিপোর্ট দেখো"]):
         SUB_AGENT_POOL.submit(fetch_performance_insights)
         send_telegram_message(chat_id, "📊 Facebook অ্যানালিটিক্স আপডেট করা হচ্ছে...")
+    elif any(k in tl for k in ["নিয়ম:", "নিয়ম:", "মনে রাখো", "নোট করো", "সবসময় ব্যবহার করবা", "সবসময় ব্যবহার করবা"]):
+        with MEMORY_LOCK:
+            BOT_MEMORY.setdefault("instructions", []).append(text[:300])
+            if len(BOT_MEMORY["instructions"]) > 20:
+                BOT_MEMORY["instructions"].pop(0)
+        sync_memory_to_channel(note_text=f"📌 নতুন নিয়ম সেভ: {text[:60]}")
+        send_telegram_message(chat_id, f"✅ আপনার নতুন নিয়মটি স্থায়ীভাবে সেভ করা হয়েছে:\n\n\"{text[:300]}\"")
     else:
+        # ২. স্মার্ট Intent Detection ও সেলফ-অ্যাওয়ারনেস উত্তর
         send_telegram_action(chat_id, "typing")
-        reply = call_gemini([{"parts": [{"text": f"{get_compact_rules_and_lessons()}\nপ্রশ্ন: {text}"}]}], fast_mode=True, max_output_tokens=600)
+        intent_prompt = (
+            f"{get_compact_rules_and_lessons()}\n"
+            f"ব্যবহারকারীর বর্তমান বার্তা: {text}\n\n"
+            "নির্দেশনা: প্রথমে বোঝো ব্যবহারকারী কী চাচ্ছে। যদি সে এমন কোনো কাজ করতে বলে যা তুমি সরাসরি করতে পারো, "
+            "তাকে পরিষ্কারভাবে বলো তুমি সেটি পারবে এবং কোন কমান্ড বা তথ্য দিলে শুরু করবে। "
+            "যদি এমন কিছু বলে যা তুমি সরাসরি পারো না (যেমন সরাসরি ফেসবুকের সেটিংস বদলানো), তবে সৎভাবে বলো সেটি পারবে না। "
+            "উত্তর হবে সংক্ষিপ্ত, সরাসরি এবং ১০০% খাঁটি বাংলায়।"
+        )
+        reply = call_gemini([{"parts": [{"text": intent_prompt}]}], system_instruction=STRICT_SYSTEM_PROMPT, fast_mode=True, max_output_tokens=600)
         send_telegram_message(chat_id, reply)
 
 
@@ -1239,26 +1274,56 @@ def process_telegram_update(update):
     chat_id = (msg.get("chat") or {}).get("id")
     if not is_authorized_user(chat_id):
         return
+
     if "document" in msg:
         d = msg["document"]
         entry = register_ebook_in_memory(d["file_id"], d.get("file_name", "ebook.pdf"), msg.get("caption", ""))
         send_telegram_message(chat_id, f"📚 ই-বুক সেভ হয়েছে: **{entry['title']}** (`{entry['id']}`)")
         return
+
     if "photo" in msg:
         fid, cap = msg["photo"][-1]["file_id"], (msg.get("caption") or "").strip()
-        if any(k in cap.lower() for k in ["symbol", "logo", "সিম্বল", "লোগো"]):
+        if any(k in cap.lower() for k in ["symbol", "logo", "সিম্বল", "লোগো", "চিহ্ন"]):
             with MEMORY_LOCK:
                 BOT_MEMORY["page_symbol_file_id"] = fid
             sync_memory_to_channel(note_text="✅ পেজের সিম্বল আপডেট হয়েছে।")
-            send_telegram_message(chat_id, "✅ সিম্বলটি স্থায়ীভাবে সেভ হয়েছে!")
+            send_telegram_message(chat_id, "✅ সিম্বলটি স্থায়ীভাবে সেভ হয়েছে! এখন থেকে প্রতিটি নতুন ছবি ও ভিডিওর ওপরে এটি স্বয়ংক্রিয়ভাবে বসবে।")
             return
         LAST_USER_PHOTO[chat_id] = {"file_id": fid, "caption": cap}
-        send_telegram_message(chat_id, "📸 ছবি সেভ হয়েছে!")
+        send_telegram_message(chat_id, "📸 ছবি সেভ হয়েছে! এটিকে পেজের লোগো/সিম্বল করতে চাইলে ক্যাপশনে 'সিম্বল' লিখে পাঠান।")
         return
+
+    # ভয়েস বা অডিও মেসেজ হ্যান্ডেলিং (নতুন যুক্ত)
+    if "voice" in msg or "audio" in msg:
+        v_obj = msg.get("voice") or msg.get("audio")
+        fid = v_obj.get("file_id")
+        mime = v_obj.get("mime_type", "audio/ogg")
+        ext = "mp3" if "mpeg" in mime or "mp3" in mime else "ogg"
+        local_audio = f"voice_{int(time.time())}.{ext}"
+        try:
+            send_telegram_action(chat_id, "typing")
+            download_telegram_file(fid, local_audio)
+            transcribed = transcribe_voice_message(local_audio, mime_type=mime)
+            if transcribed:
+                send_telegram_message(chat_id, f"🎙 আপনি বলেছেন: \"{transcribed}\"")
+                execute_command(chat_id, transcribed)
+            else:
+                send_telegram_message(chat_id, "⚠️ দুঃখিত, ভয়েস মেসেজটি স্পষ্টভাবে টেক্সটে রূপান্তর করা যায়নি। দয়া করে আবার বলুন অথবা লিখে পাঠান।")
+        finally:
+            free_memory_and_files(local_audio)
+        return
+
     text = (msg.get("text") or "").strip()
     if text:
         if text == "/start":
-            send_telegram_message(chat_id, "👋 Solo Books AI এজেন্ট প্রস্তুত! কোনো কমান্ড মুখস্থ রাখার দরকার নেই—সাধারণ বাংলায় লিখুন:\n• `ইউটিউব ভিডিও বানাও` | `নেক্সট পার্ট বানাও`\n• `ওয়েবসাইট বানাও` | `ডিপ্লয় করো`\n• `নতুন মডেল আসছে নাকি দেখো` | `আপডেট করো` | `আগের অবস্থায় ফিরে যাও`")
+            send_telegram_message(
+                chat_id,
+                "👋 Solo Books AI এজেন্ট প্রস্তুত! কোনো কমান্ড মুখস্থ রাখার দরকার নেই—সাধারণ বাংলায় লিখুন বা ভয়েস পাঠান:\n"
+                "• `বর্তমান স্ট্যাটাস দেখাও`\n"
+                "• `ইউটিউব ভিডিও বানাও` | `নেক্সট পার্ট বানাও`\n"
+                "• `আজকের কনটেন্ট বানাও` | `ওয়েবসাইট বানাও`\n"
+                "• `নতুন মডেল আসছে নাকি দেখো` | `আপডেট করো`"
+            )
             return
         execute_command(chat_id, text)
 
@@ -1273,10 +1338,8 @@ def background_scheduler_loop():
             if ADMIN_CHAT_ID and now.strftime("%H:%M") == BOT_MEMORY.get("post_time", DEFAULT_POST_TIME) and LAST_TRIGGERED_STAMP != st:
                 LAST_TRIGGERED_STAMP = st
                 SUB_AGENT_POOL.submit(generate_daily_content_package, ADMIN_CHAT_ID, "আজকের আপডেট")
-            # সাপ্তাহিক অ্যানালিটিক্স (প্রতি শুক্রবার রাত ০৮:০০)
             if now.weekday() == 4 and now.strftime("%H:%M") == "20:00":
                 SUB_AGENT_POOL.submit(fetch_performance_insights)
-            # মাসের ২৯ তারিখ রাত ১০:০০ রিসার্চ ও ১ তারিখ সকাল ০৯:০০ What's New
             if now.day == 29 and now.strftime("%H:%M") == "22:00":
                 SUB_AGENT_POOL.submit(run_monthly_research_and_verify, ADMIN_CHAT_ID, False)
             if now.day == 1 and now.strftime("%H:%M") == "09:00":
@@ -1298,7 +1361,6 @@ def home():
 @app.route("/health", methods=["GET"])
 @app.route("/ping", methods=["GET"])
 def health():
-    """UptimeRobot / Cron-job.org দিয়ে Render সার্ভার ২৪ ঘণ্টা সচল রাখার জন্য"""
     return jsonify(get_server_metrics())
 
 
