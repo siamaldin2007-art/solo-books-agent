@@ -111,14 +111,14 @@ FONT_PATH = "NotoSansBengali-Bold.ttf"
 FONT_REGULAR_PATH = "NotoSansBengali-Regular.ttf"
 
 # ==========================================
-# ইন-মেমোরি, এরর-লার্নিং, টপিক-ইউনিকনেস ও চেকপয়েন্ট স্টেট
+# ইন-মেমোরি, এরর-লার্নিং, ই-বুক গোডাউন ও চেকপয়েন্ট স্টেট
 # ==========================================
 BOT_MEMORY = {
     "instructions": [],
-    "error_lessons": [],      # নিজের ভুল থেকে শেখার ডায়েরি (Self-Correction Memory)
-    "past_topics": [],        # ডুপ্লিকেট পোস্ট ঠেকানোর মেমোরি (Topic Uniqueness)
+    "error_lessons": [],      # নিজের ভুল থেকে শেখার ডায়েরি
+    "past_topics": [],        # ডুপ্লিকেট পোস্ট ঠেকানোর মেমোরি
     "main_photo_file_id": None,
-    "saved_docs": [],
+    "saved_docs": [],         # ই-বুক / PDF লাইব্রেরি: [{"id": ..., "title": ..., "caption": ..., "file_id": ..., "file_name": ...}]
     "post_time": DEFAULT_POST_TIME,
     "timezone_note": "Bangladesh Time (Asia/Dhaka)",
     "yt_default_format": "16:9",
@@ -131,38 +131,33 @@ WEBSITE_PREVIEWS = {}      # {site_id: {"html": "...", "info": "...", "created_a
 TASK_CHECKPOINTS = {}      # {chat_id: {"task": str, "step": int, "data": dict, "ts": float}}
 CHAT_HISTORY = {}          # {chat_id: deque([{"role": str, "text": str}], maxlen=6)}
 FAILED_PUBLISH_QUEUE = []  # [{"chat_id": int, "type": str, "payload": dict, "retries": int, "next_try": float}]
-PROCESSED_UPDATES = deque(maxlen=250)  # টেলিগ্রাম ডুপ্লিকেট ওয়েবহুক গার্ড
+PROCESSED_UPDATES = deque(maxlen=250)      # টেলিগ্রাম ডুপ্লিকেট ওয়েবহুক গার্ড
+PROCESSED_FB_COMMENTS = deque(maxlen=300)  # ফেসবুক ডুপ্লিকেট কমেন্ট গার্ড
 
 LAST_TRIGGERED_STAMP = None
 START_TIME = datetime.now(pytz.timezone("Asia/Dhaka")).strftime("%Y-%m-%d %I:%M:%S %p")
 
-# ডাইনামিক ও সক্ষমতা-ভিত্তিক মডেল ক্যাশ (Fast বনাম Smart আলাদা)
 DYNAMIC_MODEL_CACHE = {
     "fast_models": [],
     "smart_models": [],
-    "metadata": {},          # {model_name: {"input_limit": int, "output_limit": int, "desc": str}}
+    "metadata": {},
     "last_updated": 0
 }
 MODEL_CACHE_LOCK = threading.Lock()
-
-# কোটা/বিলিং/অ্যাক্সেস সমস্যায় পড়া মডেলগুলোর সাময়িক কুলডাউন
-QUARANTINED_MODELS = {}    # {model_name: unblock_timestamp}
+QUARANTINED_MODELS = {}
 QUARANTINE_LOCK = threading.Lock()
-
-# সময়ের সাথে নিজেকে দ্রুত করার ইঞ্জিন (Adaptive Latency & Success Tracker)
-MODEL_STATS = {}           # {model_name: {"avg_latency": float, "ok": int, "fail": int}}
+MODEL_STATS = {}
 MODEL_STATS_LOCK = threading.Lock()
 
-# টোকেন ও স্পিড অডিট টেলিমেট্রি (Token Telemetry & Cache)
 TOKEN_STATS = {
     "total_prompt_tokens": 0,
     "total_output_tokens": 0,
     "cache_hits": 0,
     "zero_token_routes": 0,
-    "by_task": {}            # {task_tag: {"prompt": int, "output": int, "calls": int}}
+    "by_task": {}
 }
-RESPONSE_CACHE = {}        # {md5_hash: {"reply": str, "ts": float}}
-CACHE_TTL_SECONDS = 1800   # ৩০ মিনিট
+RESPONSE_CACHE = {}
+CACHE_TTL_SECONDS = 1800
 
 
 # ==========================================
@@ -192,7 +187,6 @@ CASUAL_REPLACEMENTS = [
 
 
 def normalize_casual_input(text):
-    """বাংলা, ইংরেজি, বাংলিশ, শর্টকাট ও মৌখিক কথাবার্তাকে প্রসেসযোগ্য রূপে গুছিয়ে নেয়"""
     if not text:
         return ""
     cleaned = re.sub(r"\s+", " ", str(text).strip())
@@ -202,11 +196,7 @@ def normalize_casual_input(text):
     return cleaned.strip()
 
 
-# ==========================================
-# ওয়েবহুক ডুপ্লিকেট গার্ড, কনভারসেশন মেমোরি ও টোকেন টেলিমেট্রি
-# ==========================================
 def is_duplicate_update(update_id):
-    """টেলিগ্রাম থেকে একই মেসেজ দুবার এলে ব্লক করে"""
     if update_id is None:
         return False
     with UPDATE_GUARD_LOCK:
@@ -216,8 +206,17 @@ def is_duplicate_update(update_id):
         return False
 
 
+def is_duplicate_fb_comment(comment_id):
+    if not comment_id:
+        return False
+    with UPDATE_GUARD_LOCK:
+        if comment_id in PROCESSED_FB_COMMENTS:
+            return True
+        PROCESSED_FB_COMMENTS.append(comment_id)
+        return False
+
+
 def add_chat_turn(chat_id, role, text):
-    """ফলো-আপ নির্দেশনা বোঝার জন্য শেষ ৬টি মেসেজ সংক্ষেপে মনে রাখে"""
     if not chat_id or not text:
         return
     with MEMORY_LOCK:
@@ -235,7 +234,6 @@ def get_compact_chat_history(chat_id):
 
 
 def record_token_usage(task_tag, prompt_tokens=0, output_tokens=0):
-    """কোথায় কত টোকেন খরচ হচ্ছে তা রিয়েল-টাইমে হিসাব রাখে"""
     with TELEMETRY_LOCK:
         TOKEN_STATS["total_prompt_tokens"] += int(prompt_tokens or 0)
         TOKEN_STATS["total_output_tokens"] += int(output_tokens or 0)
@@ -246,7 +244,6 @@ def record_token_usage(task_tag, prompt_tokens=0, output_tokens=0):
 
 
 def record_past_topic(topic_title):
-    """ভবিষ্যতে একই টপিকে ডুপ্লিকেট পোস্ট ঠেকাতে শিরোনাম সেভ রাখে"""
     if not topic_title:
         return
     clean_t = str(topic_title).strip()[:100]
@@ -258,7 +255,6 @@ def record_past_topic(topic_title):
 
 
 def save_task_checkpoint(chat_id, task_name, step, data):
-    """মাঝপথে নেটওয়ার্ক/সার্ভার বন্ধ হলেও যেন সেখান থেকেই শুরু করা যায়"""
     with MEMORY_LOCK:
         TASK_CHECKPOINTS[str(chat_id)] = {
             "task": task_name,
@@ -274,7 +270,6 @@ def clear_task_checkpoint(chat_id):
 
 
 def queue_failed_publish(chat_id, pub_type, payload, delay_seconds=300):
-    """পাবলিশ ব্যর্থ হলে অটো-রিট্রাই কিউতে যুক্ত করে"""
     with MEMORY_LOCK:
         if len(FAILED_PUBLISH_QUEUE) < 20:
             FAILED_PUBLISH_QUEUE.append({
@@ -287,7 +282,6 @@ def queue_failed_publish(chat_id, pub_type, payload, delay_seconds=300):
 
 
 def quarantine_model(model_name, status_code=429, seconds=None):
-    """কোটা বা অ্যাক্সেস ত্রুটি পেলে মডেলটিকে সাময়িকভাবে কুলডাউনে পাঠায়"""
     if seconds is None:
         seconds = 900 if status_code in (402, 403) else 300
     with QUARANTINE_LOCK:
@@ -305,7 +299,6 @@ def is_model_quarantined(model_name):
 
 
 def record_model_performance(model_name, latency, success=True):
-    """প্রতিটি AI কলের গতি ও সফলতা ট্র্যাক করে সময়ের সাথে সেরা মডেল উপরে তুলে আনে"""
     with MODEL_STATS_LOCK:
         stat = MODEL_STATS.get(model_name, {"avg_latency": latency, "ok": 0, "fail": 0})
         stat["avg_latency"] = round((stat["avg_latency"] * 0.6) + (latency * 0.4), 3)
@@ -317,7 +310,6 @@ def record_model_performance(model_name, latency, success=True):
 
 
 def record_error_lesson(context_name, error_msg):
-    """কোনো ভুল বা API এরর হলে তা থ্রেড-সেফভাবে মেমোরিতে সেভ করে যেন পরবর্তীতে সংশোধন করতে পারে"""
     lesson = f"[{context_name}] এড়িয়ে চলো: {str(error_msg)[:140]}"
     with MEMORY_LOCK:
         if lesson not in BOT_MEMORY["error_lessons"]:
@@ -327,7 +319,6 @@ def record_error_lesson(context_name, error_msg):
 
 
 def get_compact_rules_and_lessons():
-    """টোকেন বাঁচাতে শুধু সর্বশেষ ও গুরুত্বপূর্ণ নিয়ম এবং ভুলের নোট সংক্ষিপ্ত আকারে রিটার্ন করে"""
     with MEMORY_LOCK:
         rules = BOT_MEMORY.get("instructions", [])[-6:]
         lessons = BOT_MEMORY.get("error_lessons", [])[-4:]
@@ -356,7 +347,6 @@ def ensure_bangla_fonts():
 
 
 def load_safe_font(font_path, size):
-    """ফন্ট না থাকলে বা RAQM না থাকলেও যেন ক্র্যাশ না করে"""
     if not os.path.exists(font_path) or os.path.getsize(font_path) < 10000:
         ensure_bangla_fonts()
     if os.path.exists(font_path):
@@ -379,9 +369,6 @@ def is_authorized_user(chat_id):
     return str(chat_id) == str(ADMIN_CHAT_ID).strip()
 
 
-# ==========================================
-# স্মার্ট মাল্টি-সার্ভার লোড ব্যালেন্সার
-# ==========================================
 def get_server_metrics():
     free_ram_mb = 256
     try:
@@ -439,11 +426,195 @@ def dispatch_heavy_task_to_best_server(task_type, chat_id, payload="", aspect_ra
             print(f"সার্ভার রাউটিং ত্রুটি ({best_url}): {e}")
 
     return False
+# ==========================================
+# Facebook (Photo + Carousel + Reel + Comment-to-DM PDF) ও YouTube ইঞ্জিন
+# ==========================================
+def register_ebook_in_memory(file_id, file_name, caption=""):
+    """টেলিগ্রামে পাঠানো যেকোনো PDF/ই-বুক মেমোরি গোডাউনে ইনডেক্স করে রাখে"""
+    clean_title = (caption or file_name or "Untitled Ebook").strip()[:120]
+    doc_id = hashlib.md5(f"{file_id}_{file_name}".encode("utf-8")).hexdigest()[:8]
+    entry = {
+        "id": doc_id,
+        "title": clean_title,
+        "caption": (caption or "").strip()[:250],
+        "file_name": file_name or f"ebook_{doc_id}.pdf",
+        "file_id": file_id,
+        "added_at": datetime.now(pytz.timezone("Asia/Dhaka")).strftime("%Y-%m-%d %H:%M")
+    }
+    with MEMORY_LOCK:
+        BOT_MEMORY.setdefault("saved_docs", [])
+        # ডুপ্লিকেট এড়ানো
+        BOT_MEMORY["saved_docs"] = [d for d in BOT_MEMORY["saved_docs"] if d.get("file_id") != file_id]
+        BOT_MEMORY["saved_docs"].append(entry)
+    sync_memory_to_channel(note_text=f"📚 নতুন ই-বুক সেভ হয়েছে: {clean_title} (ID: {doc_id})")
+    return entry
 
 
-# ==========================================
-# Facebook (Photo + Carousel + 1:1 Reel/Video) ও YouTube অটো-পাবলিশিং ইঞ্জিন
-# ==========================================
+def match_ebook_for_comment(comment_text):
+    """বাংলা, ইংরেজি বা বাংলিশ কমেন্ট পড়ে AI দিয়ে সঠিক ই-বুক খুঁজে বের করে"""
+    with MEMORY_LOCK:
+        docs = list(BOT_MEMORY.get("saved_docs", []))
+    if not docs:
+        return None, "কোনো ই-বুক গোডাউনে সেভ নেই।"
+
+    catalog = "\n".join(
+        f"- ID: {d['id']} | শিরোনাম: {d['title']} | ফাইল: {d['file_name']} | বিবরণ: {d.get('caption', '')}"
+        for d in docs[-25:]
+    )
+    prompt = (
+        "তুমি একজন স্মার্ট Facebook ই-বুক সহকারী।\n"
+        f"ইউজার কমেন্ট: \"{normalize_casual_input(comment_text)}\"\n"
+        f"আমাদের সংরক্ষিত ই-বুক তালিকা:\n{catalog}\n\n"
+        "ইউজার বাংলা, ইংরেজি বা বাংলিশ যে ভাষাতেই লিখুক না কেন, সে যদি কোনো ই-বুক/PDF চায় তবে নিচের তালিকা থেকে সবচেয়ে উপযুক্ত বইটির ID দাও।\n"
+        'শুধু JSON দাও: {"wants_pdf": true/false, "doc_id": "id বা empty", "reply_note": "ইউজারের জন্য ছোট ও মিষ্টি বাংলা মেসেজ"}'
+    )
+    try:
+        raw = call_gemini([{"parts": [{"text": prompt}]}], fast_mode=True, task_tag="fb_comment_match", max_output_tokens=200)
+        parsed = safe_parse_json(raw, default={})
+        if not parsed.get("wants_pdf"):
+            return None, "কমেন্টে PDF চাওয়া হয়নি।"
+
+        target_id = parsed.get("doc_id", "").strip()
+        for d in docs:
+            if d["id"] == target_id:
+                return d, parsed.get("reply_note") or f"আপনার চাওয়া '{d['title']}' ই-বুকটি নিচে দেওয়া হলো।"
+
+        # যদি AI স্পষ্ট ID না দেয় কিন্তু একটি মাত্র বই থাকে বা সাধারণভাবে "pdf" চায়
+        if len(docs) == 1:
+            return docs[0], parsed.get("reply_note") or f"আপনার চাওয়া '{docs[0]['title']}' ই-বুকটি পাঠানো হলো।"
+        return docs[-1], parsed.get("reply_note") or f"আমাদের সর্বশেষ ই-বুক '{docs[-1]['title']}' পাঠানো হলো।"
+    except Exception as e:
+        record_error_lesson("Ebook_Match", e)
+        return None, str(e)
+
+
+def reply_to_facebook_comment(comment_id, message_text):
+    """কমেন্টের নিচে পাবলিক রিপ্লাই দেয়"""
+    if not (FB_PAGE_ACCESS_TOKEN and comment_id):
+        return False
+    try:
+        url = f"https://graph.facebook.com/v21.0/{comment_id}/comments"
+        res = HTTP.post(
+            url,
+            data={"message": message_text[:500], "access_token": FB_PAGE_ACCESS_TOKEN},
+            timeout=(10, 20)
+        ).json()
+        return "id" in res
+    except Exception as e:
+        record_error_lesson("FB_Comment_Reply", e)
+        return False
+
+
+def send_fb_private_pdf_reply(comment_id, recipient_id, doc_entry, note_text=""):
+    """টেলিগ্রাম গোডাউন থেকে PDF নামিয়ে Facebook ইনবক্সে (Private Reply/Messenger) পাঠায়"""
+    if not FB_PAGE_ACCESS_TOKEN:
+        return False, "FB_PAGE_ACCESS_TOKEN সেট করা নেই।"
+
+    ts = int(time.time())
+    safe_name = re.sub(r"[^a-zA-Z0-9._-]", "_", doc_entry.get("file_name", "ebook.pdf"))
+    if not safe_name.lower().endswith(".pdf"):
+        safe_name += ".pdf"
+    local_pdf = f"fb_dm_{ts}_{safe_name}"
+
+    try:
+        # ১. টেলিগ্রাম গোডাউন থেকে PDF ডাউনলোড
+        download_telegram_file(doc_entry["file_id"], local_pdf)
+
+        # ২. প্রথমে প্রাইভেট রিপ্লাই টেক্সট পাঠানো (কমেন্টের বিপরীতে)
+        intro_msg = note_text or f"📚 আপনার চাওয়া ই-বুক: {doc_entry['title']}"
+        if comment_id:
+            HTTP.post(
+                f"https://graph.facebook.com/v21.0/{FB_PAGE_ID}/messages",
+                json={
+                    "recipient": {"comment_id": comment_id},
+                    "message": {"text": intro_msg},
+                    "access_token": FB_PAGE_ACCESS_TOKEN
+                },
+                timeout=(15, 30)
+            )
+
+        # ৩. PDF ফাইলটি Messenger-এ আপলোড করে পাঠানো
+        if recipient_id:
+            msg_payload = {
+                "recipient": json.dumps({"id": recipient_id}),
+                "message": json.dumps({
+                    "attachment": {
+                        "type": "file",
+                        "payload": {"is_reusable": True}
+                    }
+                }),
+                "access_token": FB_PAGE_ACCESS_TOKEN
+            }
+            with open(local_pdf, "rb") as pf:
+                res = HTTP.post(
+                    f"https://graph.facebook.com/v21.0/me/messages",
+                    data=msg_payload,
+                    files={"filedata": (safe_name, pf, "application/pdf")},
+                    timeout=(20, 90)
+                ).json()
+            if "message_id" in res or "recipient_id" in res:
+                return True, f"PDF ইনবক্সে পাঠানো হয়েছে ({doc_entry['title']})"
+            err = res.get("error", {}).get("message", str(res))
+            record_error_lesson("FB_DM_PDF", err)
+            return False, err
+
+        return True, "প্রাইভেট মেসেজ পাঠানো হয়েছে।"
+    except Exception as e:
+        record_error_lesson("FB_DM_PDF_Exc", e)
+        return False, str(e)
+    finally:
+        free_memory_and_files(local_pdf)
+
+
+def handle_facebook_webhook_event(payload):
+    """ফেসবুক ওয়েবহুক থেকে আসা নতুন কমেন্ট প্রসেস করে অটো ইনবক্সে PDF পাঠায়"""
+    try:
+        entries = payload.get("entry", [])
+        for entry in entries:
+            for change in entry.get("changes", []):
+                if change.get("field") != "feed":
+                    continue
+                val = change.get("value", {})
+                if val.get("item") != "comment" or val.get("verb") != "add":
+                    continue
+
+                comment_id = val.get("comment_id")
+                if is_duplicate_fb_comment(comment_id):
+                    continue
+
+                sender = val.get("from", {})
+                sender_id = sender.get("id")
+                # নিজের পেজের কমেন্ট এড়িয়ে যাওয়া
+                if sender_id and FB_PAGE_ID and str(sender_id) == str(FB_PAGE_ID):
+                    continue
+
+                comment_text = (val.get("message") or "").strip()
+                if not comment_text:
+                    continue
+
+                doc_entry, reply_note = match_ebook_for_comment(comment_text)
+                if not doc_entry:
+                    continue
+
+                ok, msg = send_fb_private_pdf_reply(comment_id, sender_id, doc_entry, reply_note)
+                if ok:
+                    reply_to_facebook_comment(comment_id, "✅ আপনার ইনবক্সে (Messenger) পিডিএফ ই-বুকটি পাঠিয়ে দেওয়া হয়েছে, দয়া করে চেক করুন!")
+                else:
+                    reply_to_facebook_comment(comment_id, "📩 আপনার ইনবক্সে মেসেজ পাঠানো হয়েছে। দয়া করে আমাদের পেজে একবার 'Hi' লিখে মেসেজ দিন।")
+
+                if ADMIN_CHAT_ID:
+                    icon = "✅" if ok else "⚠️"
+                    send_telegram_message(
+                        ADMIN_CHAT_ID,
+                        f"{icon} Facebook কমেন্ট-টু-PDF রিপোর্ট:\n"
+                        f"• কমেন্ট: {comment_text}\n"
+                        f"• নির্বাচিত বই: {doc_entry['title']}\n"
+                        f"• ফলাফল: {msg}"
+                    )
+    except Exception as e:
+        record_error_lesson("FB_Webhook_Handler", e)
+
+
 def publish_facebook_photo(photo_path, caption=""):
     if not (FB_PAGE_ID and FB_PAGE_ACCESS_TOKEN):
         return False, "Facebook টোকেন (FB_PAGE_ID বা FB_PAGE_ACCESS_TOKEN) সেট করা হয়নি।"
@@ -493,8 +664,6 @@ def publish_facebook_carousel(photo_paths, caption=""):
                 ).json()
             if "id" in res:
                 attached_media.append({"media_fbid": res["id"]})
-            else:
-                print(f"ক্যারোজেলের ছবি আপলোড এরর ({path}): {res}")
         except Exception as e:
             print(f"ক্যারোজেলের ছবি আপলোড ত্রুটি ({path}): {e}")
 
@@ -795,8 +964,10 @@ def publish_approved_draft(chat_id, draft_id, target="all"):
         send_telegram_message(chat_id, f"পাবলিশ করতে গিয়ে সমস্যা হয়েছে: {e}")
     finally:
         free_memory_and_files(local_fb_photo, local_fb_video, local_yt_video, local_yt_thumb)
+
+
 # ==========================================
-# ৩-স্তরের AI ইঞ্জিন (মেটাডেটা-ভিত্তিক ডিসকভারি + টোকেন অডিট + কোয়ারেন্টিন + ক্যাশ)
+# ৩-স্তরের AI ইঞ্জিন (মেটাডেটা ডিসকভারি + ক্যাশ + কোয়ারেন্টিন)
 # ==========================================
 def _extract_version_score(name):
     nums = re.findall(r"\d+(?:\.\d+)?", name or "")
@@ -804,7 +975,6 @@ def _extract_version_score(name):
 
 
 def _score_model_metadata(name, meta):
-    """নাম ছাড়াই outputTokenLimit, description ও পূর্বের পারফরম্যান্স দিয়ে Fast/Smart স্কোর নির্ণয় করে"""
     out_limit = int(meta.get("output_limit", 0) or 0)
     desc = (meta.get("desc") or "").lower()
     ver = _extract_version_score(name)
@@ -836,16 +1006,13 @@ def _score_model_metadata(name, meta):
 
 
 def refresh_gemini_models_cache(probe_limit=8):
-    """Google API থেকে generateContent মডেল ও মেটাডেটা এনে Fast ও Smart ক্যাশ আপডেট করে"""
     if not GEMINI_API_KEY:
         return {"fast_models": [], "smart_models": []}
-
     if not MODEL_CACHE_LOCK.acquire(blocking=False):
         return {
             "fast_models": list(DYNAMIC_MODEL_CACHE["fast_models"]),
             "smart_models": list(DYNAMIC_MODEL_CACHE["smart_models"])
         }
-
     try:
         url = f"https://generativelanguage.googleapis.com/v1beta/models?key={GEMINI_API_KEY}"
         res = HTTP.get(url, timeout=(10, 20))
@@ -855,12 +1022,10 @@ def refresh_gemini_models_cache(probe_limit=8):
                 "fast_models": list(DYNAMIC_MODEL_CACHE["fast_models"]),
                 "smart_models": list(DYNAMIC_MODEL_CACHE["smart_models"])
             }
-
         all_models = res.json().get("models", [])
         skip_keywords = ("embedding", "imagen", "veo", "tts", "audio", "robotics", "aqa", "bis")
         metadata_map = {}
         candidates = []
-
         for m in all_models:
             name = (m.get("name") or "").replace("models/", "")
             methods = m.get("supportedGenerationMethods", [])
@@ -869,17 +1034,14 @@ def refresh_gemini_models_cache(probe_limit=8):
             lower_n = name.lower()
             if any(skip in lower_n for skip in skip_keywords):
                 continue
-
-            meta = {
+            metadata_map[name] = {
                 "input_limit": m.get("inputTokenLimit", 0),
                 "output_limit": m.get("outputTokenLimit", 0),
                 "desc": m.get("description", "")
             }
-            metadata_map[name] = meta
             candidates.append(name)
 
         candidates.sort(key=lambda n: (_extract_version_score(n), metadata_map[n].get("output_limit", 0)), reverse=True)
-
         probed_ok = []
         for model_name in candidates[:probe_limit]:
             if is_model_quarantined(model_name):
@@ -889,10 +1051,7 @@ def refresh_gemini_models_cache(probe_limit=8):
                 t0 = time.time()
                 test_res = HTTP.post(
                     test_url,
-                    json={
-                        "contents": [{"parts": [{"text": "1"}]}],
-                        "generationConfig": {"maxOutputTokens": 4}
-                    },
+                    json={"contents": [{"parts": [{"text": "1"}]}], "generationConfig": {"maxOutputTokens": 4}},
                     timeout=(5, 10)
                 )
                 latency = time.time() - t0
@@ -906,20 +1065,14 @@ def refresh_gemini_models_cache(probe_limit=8):
                 continue
 
         pool = probed_ok if probed_ok else [m for m in candidates[:6] if not is_model_quarantined(m)]
-
-        fast_sorted = sorted(pool, key=lambda n: _score_model_metadata(n, metadata_map.get(n, {}))[0], reverse=True)
-        smart_sorted = sorted(pool, key=lambda n: _score_model_metadata(n, metadata_map.get(n, {}))[1], reverse=True)
-
-        DYNAMIC_MODEL_CACHE["fast_models"] = fast_sorted
-        DYNAMIC_MODEL_CACHE["smart_models"] = smart_sorted
+        DYNAMIC_MODEL_CACHE["fast_models"] = sorted(pool, key=lambda n: _score_model_metadata(n, metadata_map.get(n, {}))[0], reverse=True)
+        DYNAMIC_MODEL_CACHE["smart_models"] = sorted(pool, key=lambda n: _score_model_metadata(n, metadata_map.get(n, {}))[1], reverse=True)
         DYNAMIC_MODEL_CACHE["metadata"] = metadata_map
         DYNAMIC_MODEL_CACHE["last_updated"] = time.time()
     except Exception as e:
         record_error_lesson("Model_Discovery", e)
-        print(f"মডেল ডিসকভারি ত্রুটি: {e}")
     finally:
         MODEL_CACHE_LOCK.release()
-
     return {
         "fast_models": list(DYNAMIC_MODEL_CACHE["fast_models"]),
         "smart_models": list(DYNAMIC_MODEL_CACHE["smart_models"])
@@ -927,23 +1080,12 @@ def refresh_gemini_models_cache(probe_limit=8):
 
 
 def get_available_gemini_models(fast_mode=True):
-    """সক্রিয় ও কোয়ারেন্টিন-মুক্ত মডেল লিস্ট রিটার্ন করে"""
     fast_list = [m for m in DYNAMIC_MODEL_CACHE.get("fast_models", []) if not is_model_quarantined(m)]
     smart_list = [m for m in DYNAMIC_MODEL_CACHE.get("smart_models", []) if not is_model_quarantined(m)]
-
-    if fast_mode:
-        ordered = fast_list + [m for m in smart_list if m not in fast_list]
-    else:
-        ordered = smart_list + [m for m in fast_list if m not in smart_list]
-
+    ordered = (fast_list + [m for m in smart_list if m not in fast_list]) if fast_mode else (smart_list + [m for m in fast_list if m not in smart_list])
     if ordered:
         with MODEL_STATS_LOCK:
-            ordered.sort(
-                key=lambda m: (
-                    MODEL_STATS.get(m, {}).get("fail", 0),
-                    MODEL_STATS.get(m, {}).get("avg_latency", 9.9)
-                )
-            )
+            ordered.sort(key=lambda m: (MODEL_STATS.get(m, {}).get("fail", 0), MODEL_STATS.get(m, {}).get("avg_latency", 9.9)))
     return ordered
 
 
@@ -952,21 +1094,15 @@ def background_model_cache_loop():
         if GEMINI_API_KEY:
             try:
                 refresh_gemini_models_cache()
-            except Exception as e:
-                print(f"ব্যাকগ্রাউন্ড মডেল ক্যাশ ত্রুটি: {e}")
-        time.sleep(21600)  # ৬ ঘণ্টা পরপর রিফ্রেশ
+            except Exception:
+                pass
+        time.sleep(21600)
 
 
 def _make_cache_key(contents, system_instruction, fast_mode, enable_web_search):
-    has_inline = any("inline_data" in p for item in contents for p in item.get("parts", []))
-    if has_inline:
+    if any("inline_data" in p for item in contents for p in item.get("parts", [])):
         return None
-    raw = json.dumps({
-        "sys": system_instruction,
-        "contents": contents,
-        "fast": fast_mode,
-        "web": enable_web_search
-    }, ensure_ascii=False, sort_keys=True)
+    raw = json.dumps({"sys": system_instruction, "contents": contents, "fast": fast_mode, "web": enable_web_search}, ensure_ascii=False, sort_keys=True)
     return hashlib.md5(raw.encode("utf-8")).hexdigest()
 
 
@@ -974,9 +1110,7 @@ def _get_cached_reply(cache_key):
     if not cache_key:
         return None
     entry = RESPONSE_CACHE.get(cache_key)
-    if not entry:
-        return None
-    if (time.time() - entry["ts"]) > CACHE_TTL_SECONDS:
+    if not entry or (time.time() - entry["ts"]) > CACHE_TTL_SECONDS:
         RESPONSE_CACHE.pop(cache_key, None)
         return None
     with TELEMETRY_LOCK:
@@ -988,140 +1122,84 @@ def _set_cached_reply(cache_key, reply):
     if not cache_key or not reply:
         return
     if len(RESPONSE_CACHE) >= 200:
-        oldest = next(iter(RESPONSE_CACHE))
-        RESPONSE_CACHE.pop(oldest, None)
+        RESPONSE_CACHE.pop(next(iter(RESPONSE_CACHE)), None)
     RESPONSE_CACHE[cache_key] = {"reply": reply, "ts": time.time()}
 
 
 def call_openrouter(prompt_text, system_instruction="তুমি একজন অত্যন্ত বুদ্ধিমান বাংলা AI এজেন্ট। সবসময় পরিচ্ছন্ন বাংলায় উত্তর দেবে।", smart_mode=False):
     if not OPENROUTER_API_KEY:
         raise Exception("OPENROUTER_API_KEY সেট করা নেই।")
-
-    headers = {
-        "Authorization": f"Bearer {OPENROUTER_API_KEY}",
-        "Content-Type": "application/json",
-        "HTTP-Referer": SELF_URL or "https://t.me",
-        "X-Title": SERVER_NAME
-    }
-
-    free_models = (
-        [
-            "openrouter/free",
-            "deepseek/deepseek-chat-v3-0324:free",
-            "meta-llama/llama-3.3-70b-instruct:free",
-            "google/gemma-3-27b-it:free"
-        ]
-        if smart_mode
-        else [
-            "openrouter/free",
-            "google/gemma-3-27b-it:free",
-            "meta-llama/llama-3.3-70b-instruct:free",
-            "deepseek/deepseek-chat-v3-0324:free"
-        ]
-    )
-
+    headers = {"Authorization": f"Bearer {OPENROUTER_API_KEY}", "Content-Type": "application/json", "HTTP-Referer": SELF_URL or "https://t.me", "X-Title": SERVER_NAME}
+    free_models = ["openrouter/free", "deepseek/deepseek-chat-v3-0324:free", "meta-llama/llama-3.3-70b-instruct:free", "google/gemma-3-27b-it:free"] if smart_mode else ["openrouter/free", "google/gemma-3-27b-it:free", "meta-llama/llama-3.3-70b-instruct:free", "deepseek/deepseek-chat-v3-0324:free"]
     last_err = None
     for model_name in free_models:
         if is_model_quarantined(model_name):
             continue
         try:
             t0 = time.time()
-            payload = {
-                "model": model_name,
-                "messages": [
-                    {"role": "system", "content": system_instruction},
-                    {"role": "user", "content": prompt_text}
-                ]
-            }
-            res = HTTP.post("https://openrouter.ai/api/v1/chat/completions", headers=headers, json=payload, timeout=(15, 120))
+            res = HTTP.post(
+                "https://openrouter.ai/api/v1/chat/completions",
+                headers=headers,
+                json={"model": model_name, "messages": [{"role": "system", "content": system_instruction}, {"role": "user", "content": prompt_text}]},
+                timeout=(15, 120)
+            )
             if res.status_code in (402, 403, 429):
                 quarantine_model(model_name, res.status_code)
                 continue
             if res.status_code == 404:
                 continue
-
             res.raise_for_status()
-            data = res.json()
-            reply = (data.get("choices", [{}])[0].get("message", {}).get("content") or "").strip()
+            reply = (res.json().get("choices", [{}])[0].get("message", {}).get("content") or "").strip()
             if reply:
                 record_model_performance(model_name, time.time() - t0, success=True)
                 return reply
         except Exception as e:
             last_err = e
-            continue
-
-    raise Exception(f"OpenRouter-এর কোনো ফ্রি মডেল থেকে উত্তর পাওয়া যায়নি: {last_err}")
+    raise Exception(f"OpenRouter ফ্রি মডেল এরর: {last_err}")
 
 
 def call_free_no_key_ai(prompt_text, system_instruction="তুমি একজন অত্যন্ত বুদ্ধিমান বাংলা AI এজেন্ট। সবসময় পরিচ্ছন্ন বাংলায় উত্তর দেবে।"):
     try:
-        url = "https://text.pollinations.ai/"
-        payload = {
-            "messages": [
-                {"role": "system", "content": system_instruction},
-                {"role": "user", "content": prompt_text}
-            ],
-            "model": "openai"
-        }
-        res = HTTP.post(url, json=payload, timeout=(15, 120))
+        res = HTTP.post("https://text.pollinations.ai/", json={"messages": [{"role": "system", "content": system_instruction}, {"role": "user", "content": prompt_text}], "model": "openai"}, timeout=(15, 120))
         if res.status_code == 200 and res.text.strip():
             return res.text.strip()
     except Exception:
         pass
-
     try:
-        encoded = urllib.parse.quote(prompt_text[:1500])
-        res = HTTP.get(f"https://text.pollinations.ai/{encoded}", timeout=(15, 90))
+        res = HTTP.get(f"https://text.pollinations.ai/{urllib.parse.quote(prompt_text[:1500])}", timeout=(15, 90))
         if res.status_code == 200 and res.text.strip():
             return res.text.strip()
     except Exception:
         pass
+    raise Exception("ফ্রি AI সার্ভার থেকে উত্তর পাওয়া যায়নি।")
 
-    raise Exception("API Key ছাড়া ফ্রি AI সার্ভার থেকে এই মুহূর্তে উত্তর পাওয়া যায়নি।")
 
-
-def call_gemini(
-    contents,
-    system_instruction="তুমি একজন অত্যন্ত বুদ্ধিমান বাংলা AI এজেন্ট ও সোশ্যাল মিডিয়া ম্যানেজার। সবসময় নির্ভুল ও পরিচ্ছন্ন বাংলায় উত্তর দেবে।",
-    fast_mode=True,
-    enable_web_search=False,
-    task_tag="general",
-    max_output_tokens=None
-):
+def call_gemini(contents, system_instruction="তুমি একজন অত্যন্ত বুদ্ধিমান বাংলা AI এজেন্ট ও সোশ্যাল মিডিয়া ম্যানেজার। সবসময় নির্ভুল ও পরিচ্ছন্ন বাংলায় উত্তর দেবে।", fast_mode=True, enable_web_search=False, task_tag="general", max_output_tokens=None):
     cache_key = _make_cache_key(contents, system_instruction, fast_mode, enable_web_search)
     cached = _get_cached_reply(cache_key)
     if cached:
         return cached
-
     last_err = None
-
     if GEMINI_API_KEY:
         candidate_models = get_available_gemini_models(fast_mode=fast_mode)
         if not candidate_models and not DYNAMIC_MODEL_CACHE.get("last_updated"):
             refreshed = refresh_gemini_models_cache(probe_limit=5)
             candidate_models = refreshed.get("fast_models" if fast_mode else "smart_models", [])
-
         for model_name in candidate_models:
             if is_model_quarantined(model_name):
                 continue
             try:
                 t0 = time.time()
                 url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={GEMINI_API_KEY}"
-                data = {
-                    "systemInstruction": {"parts": [{"text": system_instruction}]},
-                    "contents": contents
-                }
+                data = {"systemInstruction": {"parts": [{"text": system_instruction}]}, "contents": contents}
                 if max_output_tokens:
                     data["generationConfig"] = {"maxOutputTokens": int(max_output_tokens)}
                 if enable_web_search:
                     data["tools"] = [{"google_search": {}}]
-
                 res = HTTP.post(url, json=data, timeout=(15, 180))
-
                 if res.status_code == 400 and enable_web_search and "tools" in data:
                     del data["tools"]
                     res = HTTP.post(url, json=data, timeout=(15, 180))
-
                 if res.status_code in (402, 403, 429):
                     quarantine_model(model_name, res.status_code)
                     record_model_performance(model_name, time.time() - t0, success=False)
@@ -1129,23 +1207,14 @@ def call_gemini(
                 if res.status_code == 404:
                     quarantine_model(model_name, 404, seconds=3600)
                     continue
-
                 res.raise_for_status()
                 resp_json = res.json()
-
                 usage = resp_json.get("usageMetadata", {})
-                record_token_usage(
-                    task_tag,
-                    usage.get("promptTokenCount", 0),
-                    usage.get("candidatesTokenCount", 0)
-                )
-
+                record_token_usage(task_tag, usage.get("promptTokenCount", 0), usage.get("candidatesTokenCount", 0))
                 candidates = resp_json.get("candidates", [])
                 if not candidates:
                     continue
-
-                parts = candidates[0].get("content", {}).get("parts", [])
-                text_parts = [p["text"] for p in parts if "text" in p]
+                text_parts = [p["text"] for p in candidates[0].get("content", {}).get("parts", []) if "text" in p]
                 if text_parts:
                     reply = "\n".join(text_parts).strip()
                     record_model_performance(model_name, time.time() - t0, success=True)
@@ -1156,13 +1225,7 @@ def call_gemini(
                 record_model_performance(model_name, 5.0, success=False)
                 continue
 
-    extracted_text = []
-    for item in contents:
-        for part in item.get("parts", []):
-            if "text" in part:
-                extracted_text.append(part["text"])
-    prompt_str = "\n".join(extracted_text).strip()
-
+    prompt_str = "\n".join(p["text"] for item in contents for p in item.get("parts", []) if "text" in p).strip()
     if OPENROUTER_API_KEY and prompt_str:
         try:
             reply = call_openrouter(prompt_str, system_instruction, smart_mode=not fast_mode)
@@ -1170,15 +1233,13 @@ def call_gemini(
             return reply
         except Exception as or_err:
             last_err = or_err
-
     if prompt_str:
         try:
             reply = call_free_no_key_ai(prompt_str, system_instruction)
             _set_cached_reply(cache_key, reply)
             return reply
-        except Exception as fallback_err:
-            last_err = fallback_err
-
+        except Exception as fb_err:
+            last_err = fb_err
     if last_err:
         record_error_lesson(f"AI_{task_tag}", last_err)
     raise Exception(f"কোনো AI মাধ্যম থেকেই উত্তর পাওয়া যায়নি। সর্বশেষ ত্রুটি: {last_err}")
@@ -1196,13 +1257,10 @@ def safe_parse_json(raw_text, default=None):
     except Exception as e:
         record_error_lesson("JSON_Parse", e)
         return default
-
-
 # ==========================================
-# এক্সপার্ট প্ল্যানিং ও নিরাপদ ডাইনামিক স্কিল রানার
+# এক্সপার্ট প্ল্যানিং, ভয়েস ট্রান্সক্রিপশন ও ইন্টেন্ট রাউটার
 # ==========================================
 def expert_plan_task(user_goal, server_info=""):
-    """নতুন বা জটিল কাজের জন্য ছোট ও বাস্তবসম্মত ধাপ তৈরি করে"""
     prompt = (
         f"কাজ: {normalize_casual_input(user_goal)}\n"
         f"সার্ভার অবস্থা: {server_info}\n"
@@ -1211,40 +1269,11 @@ def expert_plan_task(user_goal, server_info=""):
     return call_gemini([{"parts": [{"text": prompt}]}], fast_mode=True, task_tag="expert_plan", max_output_tokens=250)
 
 
-def run_safe_python_skill(code_str, context_data=None):
-    """সীমিত ও নিরাপদ স্যান্ডবক্সে ছোট পাইথন লজিক চালায় (ক্ষতিকর মডিউল ব্লক করে)"""
-    blocked = ("import os", "import sys", "subprocess", "shutil", "open(", "eval(", "exec(", "__import__")
-    if any(b in code_str for b in blocked):
-        return False, "নিরাপত্তার কারণে এই কোডটি চালানো যাবে না।"
-
-    safe_builtins = {
-        "len": len, "sum": sum, "min": min, "max": max, "round": round,
-        "abs": abs, "str": str, "int": int, "float": float, "list": list,
-        "dict": dict, "range": range, "sorted": sorted, "enumerate": enumerate
-    }
-    local_env = {"data": context_data or {}, "result": None}
-    try:
-        exec(code_str, {"__builtins__": safe_builtins}, local_env)
-        return True, local_env.get("result")
-    except Exception as e:
-        record_error_lesson("Dynamic_Skill", e)
-        return False, str(e)
-
-
-# ==========================================
-# ভাষা-নিরপেক্ষ ভয়েস ট্রান্সক্রিপশন, জিরো-টোকেন রাউটার ও ইন্টেন্ট ডিটেক্টর
-# ==========================================
 def transcribe_telegram_voice(voice_bytes):
-    """বাংলা, ইংরেজি বা মিশ্র (বাংলিশ) ভয়েস হুবহু টেক্সটে রূপান্তর করে"""
     b64_audio = base64.b64encode(voice_bytes).decode("utf-8")
     contents = [{
         "parts": [
-            {
-                "text": (
-                    "এই ভয়েস মেসেজটি মনোযোগ দিয়ে শোনো। বক্তা বাংলায় বললে বাংলায়, ইংরেজিতে বললে ইংরেজিতে, "
-                    "এবং মিশ্র ভাষায় বললে সেভাবেই হুবহু ট্রান্সক্রাইব করো। অতিরিক্ত কোনো ব্যাখ্যা লিখবে না।"
-                )
-            },
+            {"text": "এই ভয়েস মেসেজটি বাংলা/ইংরেজি/মিশ্র ভাষায় হুবহু ট্রান্সক্রাইব করো। অতিরিক্ত ব্যাখ্যা লিখবে না।"},
             {"inline_data": {"mime_type": "audio/ogg", "data": b64_audio}}
         ]
     }]
@@ -1256,21 +1285,24 @@ def convert_foreign_time_to_bd(tz_name, hour_24, minute):
         foreign_tz = pytz.timezone(tz_name)
         bd_tz = pytz.timezone("Asia/Dhaka")
         now_foreign = datetime.now(foreign_tz).replace(hour=int(hour_24), minute=int(minute), second=0, microsecond=0)
-        bd_dt = now_foreign.astimezone(bd_tz)
-        return bd_dt.strftime("%H:%M")
+        return now_foreign.astimezone(bd_tz).strftime("%H:%M")
     except Exception:
         return f"{int(hour_24):02d}:{int(minute):02d}"
 
 
 def fast_zero_token_route(user_text, chat_id=None):
-    """সহজ কমান্ডে AI কল না করেই ০ টোকেনে ইন্টেন্ট নির্ধারণ করে"""
     t = normalize_casual_input(user_text)
-    tl = t.lower()
+    tl = t.lower().strip()
 
-    if any(k in tl for k in ["স্ট্যাটাস", "status", "diag", "টোকেন রিপোর্ট", "মডেল কী", "কানেক্টেড"]):
+    if tl in ("/status", "/diag", "status", "diag", "স্ট্যাটাস", "সিস্টেম রিপোর্ট", "টোকেন রিপোর্ট", "মডেল কী"):
         with TELEMETRY_LOCK:
             TOKEN_STATS["zero_token_routes"] += 1
         return {"action": "show_status", "aspect_ratio": "1:1", "clean_payload": t}
+
+    if tl in ("/ebooks", "/books", "ইবুক তালিকা", "বইয়ের তালিকা", "সেভ করা বই"):
+        with TELEMETRY_LOCK:
+            TOKEN_STATS["zero_token_routes"] += 1
+        return {"action": "list_ebooks", "aspect_ratio": "1:1", "clean_payload": t}
 
     if any(k in tl for k in ["/resume", "আগের কাজ", "মাঝখান থেকে", "রিজিউম"]):
         with TELEMETRY_LOCK:
@@ -1313,21 +1345,15 @@ def analyze_user_intent(user_text, chat_id=None):
     clean_text = normalize_casual_input(user_text)
     compact_ctx = get_compact_rules_and_lessons()
     history_ctx = get_compact_chat_history(chat_id) if chat_id else ""
-    current_schedule = f"{BOT_MEMORY.get('post_time')} BD Time"
-    has_draft = bool(PENDING_DRAFTS)
-    has_last_photo = bool(chat_id and chat_id in LAST_USER_PHOTO)
-
     router_prompt = (
         "Intent Router। গ্রামার/বানান/বাংলিশ যাই হোক মূল উদ্দেশ্য বুঝে শুধু JSON দাও।\n"
-        f"Context: {compact_ctx}\n"
-        f"History:\n{history_ctx}\n"
-        f"Schedule: {current_schedule} | Draft: {has_draft} | Photo: {has_last_photo}\n"
+        f"Context: {compact_ctx}\nHistory:\n{history_ctx}\n"
+        f"Schedule: {BOT_MEMORY.get('post_time')} BD Time | Draft: {bool(PENDING_DRAFTS)} | Photo: {bool(chat_id and chat_id in LAST_USER_PHOTO)}\n"
         f"Message: \"{clean_text}\"\n"
         "Actions: publish_last_photo, publish_pending, set_schedule, teach_rule, generate_now, "
-        "create_preview_card, create_carousel, create_image, create_video, create_website, resume_task, show_status, general_task.\n"
+        "create_preview_card, create_carousel, create_image, create_video, create_website, resume_task, list_ebooks, show_status, general_task.\n"
         'JSON: {"action":"","publish_target":"all","aspect_ratio":"1:1","tz_iana":"Asia/Dhaka","hour_24":20,"minute":0,"human_time_label":"","clean_payload":""}'
     )
-
     raw = call_gemini([{"parts": [{"text": router_prompt}]}], fast_mode=True, task_tag="intent_router", max_output_tokens=220)
     parsed = safe_parse_json(raw)
     if parsed and parsed.get("action"):
@@ -1336,7 +1362,7 @@ def analyze_user_intent(user_text, chat_id=None):
 
 
 # ==========================================
-# টেলিগ্রাম প্রাইভেট চ্যানেল (গোডাউন মেমোরি)
+# টেলিগ্রাম প্রাইভেট চ্যানেল (গোডাউন মেমোরি) ও মেসেজিং
 # ==========================================
 def sync_memory_to_channel(note_text=None):
     if not STORAGE_CHANNEL_ID or not TELEGRAM_TOKEN:
@@ -1356,10 +1382,9 @@ def sync_memory_to_channel(note_text=None):
             timeout=(10, 20)
         ).json()
         if res.get("ok"):
-            msg_id = res["result"]["message_id"]
             HTTP.post(
                 f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/pinChatMessage",
-                json={"chat_id": STORAGE_CHANNEL_ID, "message_id": msg_id, "disable_notification": True},
+                json={"chat_id": STORAGE_CHANNEL_ID, "message_id": res["result"]["message_id"], "disable_notification": True},
                 timeout=(10, 20)
             )
     except Exception as e:
@@ -1373,14 +1398,14 @@ def load_memory_from_channel():
         res = HTTP.get(f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/getChat?chat_id={STORAGE_CHANNEL_ID}", timeout=(10, 20)).json()
         pinned_text = (res.get("result") or {}).get("pinned_message", {}).get("text", "")
         if "#BOT_MEMORY_STATE" in pinned_text:
-            raw_json = pinned_text.split("#BOT_MEMORY_STATE\n", 1)[1]
-            loaded = json.loads(raw_json)
+            loaded = json.loads(pinned_text.split("#BOT_MEMORY_STATE\n", 1)[1])
             if isinstance(loaded, dict):
                 with MEMORY_LOCK:
                     BOT_MEMORY.update(loaded)
                     BOT_MEMORY.setdefault("error_lessons", [])
                     BOT_MEMORY.setdefault("instructions", [])
                     BOT_MEMORY.setdefault("past_topics", [])
+                    BOT_MEMORY.setdefault("saved_docs", [])
     except Exception as e:
         print(f"মেমোরি রিকভার ত্রুটি: {e}")
 
@@ -1398,18 +1423,13 @@ def archive_file_to_channel(file_id, file_type, caption=""):
         )
     except Exception as e:
         print(f"ফাইল আর্কাইভ ত্রুটি: {e}")
-# ==========================================
-# টেলিগ্রাম কমিউনিকেশন ও ফাইল হেল্পার
-# ==========================================
+
+
 def send_telegram_action(chat_id, action="typing"):
     if not TELEGRAM_TOKEN or not chat_id:
         return
     try:
-        HTTP.post(
-            f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendChatAction",
-            json={"chat_id": chat_id, "action": action},
-            timeout=(3, 6)
-        )
+        HTTP.post(f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendChatAction", json={"chat_id": chat_id, "action": action}, timeout=(3, 6))
     except Exception:
         pass
 
@@ -1420,7 +1440,6 @@ def send_telegram_message(chat_id, text, reply_markup=None):
     text_str = str(text or "").strip()
     if not text_str:
         return None
-
     url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage"
     chunks = [text_str[i:i + 3900] for i in range(0, len(text_str), 3900)]
     last_res = None
@@ -1429,8 +1448,7 @@ def send_telegram_message(chat_id, text, reply_markup=None):
         if reply_markup and idx == len(chunks) - 1:
             payload["reply_markup"] = reply_markup
         try:
-            r = HTTP.post(url, json=payload, timeout=(10, 25)).json()
-            last_res = r
+            last_res = HTTP.post(url, json=payload, timeout=(10, 25)).json()
         except Exception as e:
             print(f"টেলিগ্রাম মেসেজ পাঠানোর ত্রুটি: {e}")
     return last_res
@@ -1439,13 +1457,12 @@ def send_telegram_message(chat_id, text, reply_markup=None):
 def send_telegram_photo(chat_id, photo_path, caption="", reply_markup=None):
     if not TELEGRAM_TOKEN or not photo_path or not os.path.exists(photo_path):
         return None
-    url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendPhoto"
     try:
         with open(photo_path, "rb") as f:
             data = {"chat_id": chat_id, "caption": (caption or "")[:1000]}
             if reply_markup:
                 data["reply_markup"] = json.dumps(reply_markup)
-            return HTTP.post(url, data=data, files={"photo": f}, timeout=(15, 60)).json()
+            return HTTP.post(f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendPhoto", data=data, files={"photo": f}, timeout=(15, 60)).json()
     except Exception as e:
         print(f"টেলিগ্রাম ছবি পাঠানোর ত্রুটি: {e}")
         return None
@@ -1454,13 +1471,12 @@ def send_telegram_photo(chat_id, photo_path, caption="", reply_markup=None):
 def send_telegram_video(chat_id, video_path, caption="", reply_markup=None):
     if not TELEGRAM_TOKEN or not video_path or not os.path.exists(video_path):
         return None
-    url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendVideo"
     try:
         with open(video_path, "rb") as f:
             data = {"chat_id": chat_id, "caption": (caption or "")[:1000]}
             if reply_markup:
                 data["reply_markup"] = json.dumps(reply_markup)
-            return HTTP.post(url, data=data, files={"video": f}, timeout=(20, 120)).json()
+            return HTTP.post(f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendVideo", data=data, files={"video": f}, timeout=(20, 120)).json()
     except Exception as e:
         print(f"টেলিগ্রাম ভিডিও পাঠানোর ত্রুটি: {e}")
         return None
@@ -1469,11 +1485,10 @@ def send_telegram_video(chat_id, video_path, caption="", reply_markup=None):
 def send_telegram_document(chat_id, doc_path, caption=""):
     if not TELEGRAM_TOKEN or not doc_path or not os.path.exists(doc_path):
         return None
-    url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendDocument"
     try:
         with open(doc_path, "rb") as f:
             return HTTP.post(
-                url,
+                f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendDocument",
                 data={"chat_id": chat_id, "caption": (caption or "")[:1000]},
                 files={"document": f},
                 timeout=(20, 90)
@@ -1486,14 +1501,10 @@ def send_telegram_document(chat_id, doc_path, caption=""):
 def download_telegram_file(file_id, save_path):
     if not TELEGRAM_TOKEN or not file_id:
         raise ValueError("TELEGRAM_TOKEN বা file_id পাওয়া যায়নি।")
-    info = HTTP.get(
-        f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/getFile?file_id={file_id}",
-        timeout=(10, 20)
-    ).json()
+    info = HTTP.get(f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/getFile?file_id={file_id}", timeout=(10, 20)).json()
     if not info.get("ok"):
         raise Exception(f"টেলিগ্রাম ফাইল তথ্য পাওয়া যায়নি: {info}")
-    file_path = info["result"]["file_path"]
-    dl_url = f"https://api.telegram.org/file/bot{TELEGRAM_TOKEN}/{file_path}"
+    dl_url = f"https://api.telegram.org/file/bot{TELEGRAM_TOKEN}/{info['result']['file_path']}"
     res = HTTP.get(dl_url, timeout=(15, 60))
     res.raise_for_status()
     with open(save_path, "wb") as f:
@@ -1502,7 +1513,7 @@ def download_telegram_file(file_id, save_path):
 
 
 # ==========================================
-# মিডিয়া ও গ্রাফিক্স ইঞ্জিন (প্রিভিউ কার্ড, ক্যারোজেল, ভিডিও)
+# মিডিয়া ও গ্রাফিক্স ইঞ্জিন (কার্ড, ক্যারোজেল, ভিডিও)
 # ==========================================
 def _aspect_to_size(aspect_ratio="1:1"):
     if aspect_ratio == "16:9":
@@ -1514,146 +1525,81 @@ def _aspect_to_size(aspect_ratio="1:1"):
 
 def create_styled_card_image(title, subtitle="", badge="আপডেট", output_path="card.png", aspect_ratio="1:1", bg_theme=0):
     w, h = _aspect_to_size(aspect_ratio)
-    palettes = [
-        ((15, 23, 42), (30, 41, 59), (56, 189, 248)),
-        ((24, 24, 27), (39, 39, 42), (244, 63, 94)),
-        ((6, 78, 59), (17, 94, 89), (52, 211, 153)),
-        ((49, 46, 129), (67, 56, 202), (167, 139, 250)),
-    ]
+    palettes = [((15, 23, 42), (30, 41, 59), (56, 189, 248)), ((24, 24, 27), (39, 39, 42), (244, 63, 94)), ((6, 78, 59), (17, 94, 89), (52, 211, 153)), ((49, 46, 129), (67, 56, 202), (167, 139, 250))]
     c_top, c_bot, accent = palettes[bg_theme % len(palettes)]
-
     img = Image.new("RGB", (w, h), c_top)
     draw = ImageDraw.Draw(img)
-
-    # হালকা গ্রেডিয়েন্ট ব্যাকগ্রাউন্ড
     for y in range(0, h, 4):
         ratio = y / max(h, 1)
-        r = int(c_top[0] + (c_bot[0] - c_top[0]) * ratio)
-        g = int(c_top[1] + (c_bot[1] - c_top[1]) * ratio)
-        b = int(c_top[2] + (c_bot[2] - c_top[2]) * ratio)
-        draw.rectangle([(0, y), (w, y + 4)], fill=(r, g, b))
-
-    # বর্ডার ও অ্যাকসেন্ট বার
+        draw.rectangle([(0, y), (w, y + 4)], fill=(int(c_top[0] + (c_bot[0] - c_top[0]) * ratio), int(c_top[1] + (c_bot[1] - c_top[1]) * ratio), int(c_top[2] + (c_bot[2] - c_top[2]) * ratio)))
     pad = int(min(w, h) * 0.06)
     draw.rounded_rectangle([pad, pad, w - pad, h - pad], radius=32, outline=accent, width=4)
-
     badge_font = load_safe_font(FONT_PATH, int(min(w, h) * 0.032))
     title_font = load_safe_font(FONT_PATH, int(min(w, h) * 0.068))
     sub_font = load_safe_font(FONT_REGULAR_PATH, int(min(w, h) * 0.038))
-
-    # ব্যাজ
     draw.rounded_rectangle([pad + 40, pad + 40, pad + 280, pad + 100], radius=16, fill=accent)
     draw.text((pad + 60, pad + 52), str(badge)[:18], font=badge_font, fill=(15, 23, 42))
-
-    # শিরোনাম
     wrap_chars = 24 if aspect_ratio == "1:1" else (34 if aspect_ratio == "16:9" else 18)
-    wrapped_title = textwrap.wrap(str(title or "নতুন আপডেট"), width=wrap_chars)
     y_cursor = int(h * 0.28)
-    for line in wrapped_title[:4]:
+    for line in textwrap.wrap(str(title or "নতুন আপডেট"), width=wrap_chars)[:4]:
         draw.text((pad + 45, y_cursor), line, font=title_font, fill=(255, 255, 255))
         y_cursor += int(min(w, h) * 0.095)
-
-    # সাবটাইটেল
     if subtitle:
         y_cursor += 24
-        sub_wrap = textwrap.wrap(str(subtitle), width=wrap_chars + 12)
-        for line in sub_wrap[:5]:
+        for line in textwrap.wrap(str(subtitle), width=wrap_chars + 12)[:5]:
             draw.text((pad + 45, y_cursor), line, font=sub_font, fill=(203, 213, 225))
             y_cursor += int(min(w, h) * 0.056)
-
-    # ফুটার
     draw.text((pad + 45, h - pad - 65), f"• {SERVER_NAME}", font=badge_font, fill=accent)
     img.save(output_path, "PNG", optimize=True)
     return output_path
 
 
 def create_video_from_image(image_path, output_path="video.mp4", duration=4.0, aspect_ratio="1:1"):
-    """র‍্যাম-সুরক্ষিত ভিডিও জেনারেটর (কম র‍্যাম হলে স্বয়ংক্রিয়ভাবে হালকা FPS ব্যবহার করে)"""
     w, h = _aspect_to_size(aspect_ratio)
-    metrics = get_server_metrics()
-    fps = 12 if metrics["free_ram_mb"] < 350 else 20
-
+    fps = 12 if get_server_metrics()["free_ram_mb"] < 350 else 20
     base_img = Image.open(image_path).convert("RGB").resize((w, h), Image.Resampling.LANCZOS)
-    base_arr = np.array(base_img)
 
     def make_frame(t):
-        # হালকা জুম-ইন অ্যানিমেশন
         zoom = 1.0 + (0.04 * (t / max(duration, 0.1)))
         zw, zh = int(w / zoom), int(h / zoom)
-        x1 = (w - zw) // 2
-        y1 = (h - zh) // 2
-        cropped = base_img.crop((x1, y1, x1 + zw, y1 + zh)).resize((w, h), Image.Resampling.BILINEAR)
-        return np.array(cropped)
+        return np.array(base_img.crop(((w - zw) // 2, (h - zh) // 2, (w + zw) // 2, (h + zh) // 2)).resize((w, h), Image.Resampling.BILINEAR))
 
     clip = None
     try:
         clip = VideoClip(make_frame, duration=duration)
-        clip.write_videofile(
-            output_path,
-            fps=fps,
-            codec="libx264",
-            audio=False,
-            preset="ultrafast",
-            logger=None
-        )
+        clip.write_videofile(output_path, fps=fps, codec="libx264", audio=False, preset="ultrafast", logger=None)
     finally:
         if clip:
             try:
                 clip.close()
             except Exception:
                 pass
-        del base_arr
         gc.collect()
     return output_path
 
 
 def generate_carousel_package(chat_id, topic):
-    """একই টপিকে সর্বোচ্চ ১০টি স্লাইডের ক্যারোজেল বানিয়ে টেলিগ্রামে পাঠায় ও চাইলে Facebook-এ পোস্ট করে"""
     if not HEAVY_TASK_LOCK.acquire(blocking=False):
         send_telegram_message(chat_id, "⏳ আরেকটি ভারী কাজ চলছে। শেষ হলে আবার চেষ্টা করুন।")
         return
-
     ts = int(time.time())
     slide_paths = []
     try:
         send_telegram_action(chat_id, "upload_photo")
         send_telegram_message(chat_id, f"🎨 '{topic}' বিষয়ে ক্যারোজেল স্লাইড তৈরি হচ্ছে...")
-
-        rules = get_compact_rules_and_lessons()
-        prompt = (
-            f"টপিক: {normalize_casual_input(topic)}\n{rules}\n"
-            "একটি আকর্ষণীয় Facebook ক্যারোজেলের জন্য ৫ থেকে ১০টি স্লাইড ও একটি ক্যাপশন দাও। শুধু JSON দাও:\n"
-            '{"caption":"","slides":[{"badge":"পয়েন্ট ১","title":"","subtitle":""}]}'
-        )
-        raw = call_gemini([{"parts": [{"text": prompt}]}], fast_mode=True, task_tag="carousel_plan", max_output_tokens=1000)
-        parsed = safe_parse_json(raw, default={})
-        slides = parsed.get("slides", [])[:10]
+        prompt = f"টপিক: {normalize_casual_input(topic)}\n{get_compact_rules_and_lessons()}\nএকটি আকর্ষণীয় Facebook ক্যারোজেলের জন্য ৫ থেকে ১০টি স্লাইড ও ক্যাপশন JSON দাও:\n" + '{"caption":"","slides":[{"badge":"পয়েন্ট ১","title":"","subtitle":""}]}'
+        parsed = safe_parse_json(call_gemini([{"parts": [{"text": prompt}]}], fast_mode=True, task_tag="carousel_plan", max_output_tokens=1000), default={})
+        slides = parsed.get("slides", [])[:10] or [{"badge": "স্লাইড ১", "title": topic[:60], "subtitle": "গুরুত্বপূর্ণ তথ্য"}]
         caption = parsed.get("caption") or f"{topic}\n#bangla #update"
-
-        if not slides:
-            slides = [
-                {"badge": "স্লাইড ১", "title": topic[:60], "subtitle": "গুরুত্বপূর্ণ তথ্য ও আপডেট"},
-                {"badge": "স্লাইড ২", "title": "মূল পয়েন্ট", "subtitle": "বিস্তারিত জানতে ক্যাপশন পড়ুন"}
-            ]
-
         for idx, s in enumerate(slides):
             p = f"carousel_{ts}_{idx}.png"
-            create_styled_card_image(
-                s.get("title", topic),
-                s.get("subtitle", ""),
-                s.get("badge", f"স্লাইড {idx + 1}"),
-                output_path=p,
-                aspect_ratio="1:1",
-                bg_theme=idx
-            )
+            create_styled_card_image(s.get("title", topic), s.get("subtitle", ""), s.get("badge", f"স্লাইড {idx + 1}"), p, "1:1", idx)
             slide_paths.append(p)
             send_telegram_photo(chat_id, p, caption=f"স্লাইড {idx + 1}/{len(slides)}: {s.get('title', '')}")
-
         record_past_topic(topic)
         if FB_PAGE_ID and FB_PAGE_ACCESS_TOKEN:
             fb_ok, fb_msg = publish_facebook_carousel(slide_paths, caption)
-            icon = "✅" if fb_ok else "❌"
-            send_telegram_message(chat_id, f"{icon} ক্যারোজেল রিপোর্ট: {fb_msg}")
+            send_telegram_message(chat_id, f"{'✅' if fb_ok else '❌'} ক্যারোজেল রিপোর্ট: {fb_msg}")
         else:
             send_telegram_message(chat_id, f"✅ {len(slide_paths)}টি স্লাইড তৈরি হয়েছে!\n\n📝 প্রস্তাবিত ক্যাপশন:\n{caption}")
     except Exception as e:
@@ -1662,183 +1608,72 @@ def generate_carousel_package(chat_id, topic):
     finally:
         HEAVY_TASK_LOCK.release()
         free_memory_and_files(*slide_paths)
-
-
-def create_bangla_pdf(title, body_text, output_path="doc.pdf"):
-    """বাংলা ও ইংরেজি টেক্সটসহ নিরাপদ PDF তৈরি করে"""
-    c = canvas.Canvas(output_path, pagesize=A4)
-    width, height = A4
-
-    font_name = "Helvetica"
-    if os.path.exists(FONT_REGULAR_PATH):
-        try:
-            pdfmetrics.registerFont(TTFont("NotoBangla", FONT_REGULAR_PATH))
-            font_name = "NotoBangla"
-        except Exception:
-            pass
-
-    c.setFont(font_name, 16)
-    c.drawString(50, height - 60, str(title)[:80])
-    c.setFont(font_name, 11)
-    y = height - 95
-
-    for para in str(body_text).splitlines():
-        wrapped = textwrap.wrap(para, width=78) or [""]
-        for line in wrapped:
-            if y < 50:
-                c.showPage()
-                c.setFont(font_name, 11)
-                y = height - 60
-            c.drawString(50, y, line)
-            y -= 17
-    c.save()
-    return output_path
-
-
 # ==========================================
-# চেকপয়েন্ট-যুক্ত ওয়েবসাইট জেনারেটর (মাঝপথে বন্ধ হলে সেখান থেকেই শুরু!)
+# ওয়েবসাইট জেনারেটর ও প্যারালাল ডেইলি প্যাকেজ
 # ==========================================
 def generate_full_website(chat_id, request_text, resume_state=None):
-    """৪ ধাপে (Plan -> HTML Draft -> Verify -> Package) স্মার্ট ওয়েবসাইট তৈরি ও অটো-রিজিউম"""
     if not HEAVY_TASK_LOCK.acquire(blocking=False):
         send_telegram_message(chat_id, "⏳ আরেকটি ভারী কাজ চলছে। শেষ হলে /resume দিয়ে আবার শুরু করুন।")
         return
-
     ts = int(time.time())
-    html_path = f"site_{ts}.html"
-    zip_path = f"site_{ts}.zip"
+    html_path, zip_path = f"site_{ts}.html", f"site_{ts}.zip"
     state = resume_state or {"step": 0, "request": request_text, "plan": "", "html": ""}
-
     try:
         req_text = state.get("request") or request_text
-        send_telegram_action(chat_id, "typing")
-
-        # ধাপ ১: পরিকল্পনা
         if state["step"] < 1:
-            send_telegram_message(chat_id, "🧭 ধাপ ১/৩: ওয়েবসাইটের আধুনিক স্ট্রাকচার ও ডিজাইন প্ল্যান করা হচ্ছে...")
-            plan = expert_plan_task(req_text, server_info=json.dumps(get_server_metrics()))
-            state["plan"] = plan
+            send_telegram_message(chat_id, "🧭 ধাপ ১/৩: ওয়েবসাইটের স্ট্রাকচার প্ল্যান করা হচ্ছে...")
+            state["plan"] = expert_plan_task(req_text, server_info=json.dumps(get_server_metrics()))
             state["step"] = 1
             save_task_checkpoint(chat_id, "website", 1, state)
-
-        # ধাপ ২: সম্পূর্ণ HTML/CSS/JS তৈরি (Smart মডেল দিয়ে)
         if state["step"] < 2:
-            send_telegram_message(chat_id, "💻 ধাপ ২/৩: সম্পূর্ণ রেসপন্সিভ HTML/CSS/JS কোড তৈরি করা হচ্ছে...")
-            build_prompt = (
-                f"নিচের চাহিদা অনুযায়ী একটি আধুনিক, প্রিমিয়াম, মোবাইল-ফ্রেন্ডলি সিঙ্গেল-ফাইল HTML ওয়েবসাইট বানাও।\n"
-                f"চাহিদা: {normalize_casual_input(req_text)}\n"
-                f"পরিকল্পনা: {state.get('plan', '')}\n"
-                "সব CSS ও JS একই ফাইলের ভেতর দাও। শুধুমাত্র সম্পূর্ণ <!DOCTYPE html>...</html> কোড দেবে।"
-            )
-            raw_html = call_gemini([{"parts": [{"text": build_prompt}]}], fast_mode=False, task_tag="website_draft", max_output_tokens=4000)
-            cleaned_html = re.sub(r"^```(?:html)?\s*", "", raw_html.strip(), flags=re.IGNORECASE)
-            cleaned_html = re.sub(r"\s*```$", "", cleaned_html.strip())
-            state["html"] = cleaned_html
+            send_telegram_message(chat_id, "💻 ধাপ ২/৩: HTML/CSS/JS কোড তৈরি করা হচ্ছে...")
+            raw_html = call_gemini([{"parts": [{"text": f"চাহিদা: {normalize_casual_input(req_text)}\nপরিকল্পনা: {state.get('plan', '')}\nশুধুমাত্র সম্পূর্ণ <!DOCTYPE html>...</html> কোড দাও।"}]}], fast_mode=False, task_tag="website_draft", max_output_tokens=4000)
+            state["html"] = re.sub(r"\s*```$", "", re.sub(r"^```(?:html)?\s*", "", raw_html.strip(), flags=re.IGNORECASE).strip())
             state["step"] = 2
             save_task_checkpoint(chat_id, "website", 2, state)
-
-        # ধাপ ৩: প্যাকেজিং ও লাইভ প্রিভিউ সেভ
         html_code = state.get("html", "")
         if "<html" not in html_code.lower():
             raise Exception("বৈধ HTML কোড তৈরি হয়নি।")
-
         with open(html_path, "w", encoding="utf-8") as f:
             f.write(html_code)
-
         with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
             zf.write(html_path, arcname="index.html")
-
         site_id = f"site_{ts}"
-        WEBSITE_PREVIEWS[site_id] = {
-            "html": html_code,
-            "info": req_text[:100],
-            "created_at": datetime.now(pytz.timezone("Asia/Dhaka")).strftime("%Y-%m-%d %H:%M")
-        }
+        WEBSITE_PREVIEWS[site_id] = {"html": html_code, "info": req_text[:100], "created_at": datetime.now(pytz.timezone("Asia/Dhaka")).strftime("%Y-%m-%d %H:%M")}
         clear_task_checkpoint(chat_id)
-
-        preview_note = f"\n🌐 লাইভ প্রিভিউ: {SELF_URL}/preview/{site_id}" if SELF_URL else ""
-        send_telegram_document(chat_id, zip_path, caption=f"✅ আপনার ওয়েবসাইট প্রস্তুত!{preview_note}")
+        send_telegram_document(chat_id, zip_path, caption=f"✅ আপনার ওয়েবসাইট প্রস্তুত!{f' 🌐 লাইভ প্রিভিউ: {SELF_URL}/preview/{site_id}' if SELF_URL else ''}")
     except Exception as e:
         record_error_lesson("Website_Gen", e)
-        send_telegram_message(
-            chat_id,
-            f"⚠️ ওয়েবসাইট তৈরির কাজ মাঝপথে থেমে গেছে (ধাপ {state.get('step', 0)} পর্যন্ত সেভ আছে)।\n"
-            f"ত্রুটি: {e}\n"
-            "💡 আবার ঠিক সেখান থেকে শুরু করতে `/resume` লিখুন।"
-        )
+        send_telegram_message(chat_id, f"⚠️ ওয়েবসাইট তৈরি থেমে গেছে (ধাপ {state.get('step', 0)})। ত্রুটি: {e}\n`/resume` লিখুন।")
     finally:
         HEAVY_TASK_LOCK.release()
         free_memory_and_files(html_path, zip_path)
 
 
-# ==========================================
-# প্যারালাল দৈনিক কনটেন্ট প্যাকেজ (Facebook + YouTube)
-# ==========================================
 def generate_daily_content_package(chat_id, topic_hint=""):
     if not HEAVY_TASK_LOCK.acquire(blocking=False):
         send_telegram_message(chat_id, "⏳ আরেকটি ভারী কাজ চলছে। শেষ হলে চেষ্টা করুন।")
         return
-
     ts = int(time.time())
-    fb_photo_path = f"daily_fb_{ts}.png"
-    fb_video_path = f"daily_reel_{ts}.mp4"
-    yt_thumb_path = f"daily_yt_thumb_{ts}.png"
-
+    fb_photo_path, fb_video_path, yt_thumb_path = f"daily_fb_{ts}.png", f"daily_reel_{ts}.mp4", f"daily_yt_thumb_{ts}.png"
     try:
-        send_telegram_action(chat_id, "typing")
         send_telegram_message(chat_id, "🚀 প্যারালাল সাব-এজেন্টের মাধ্যমে দৈনিক কনটেন্ট প্যাকেজ তৈরি হচ্ছে...")
-
         with MEMORY_LOCK:
             past = BOT_MEMORY.get("past_topics", [])[-10:]
-        avoid_str = ", ".join(past) if past else "নেই"
-        rules = get_compact_rules_and_lessons()
-
-        prompt = (
-            f"ইঙ্গিত: {topic_hint or 'বাংলাদেশের দর্শকদের জন্য একটি কার্যকর ও ট্রেন্ডিং টিপস/আপডেট'}\n"
-            f"আগের ব্যবহৃত টপিক (এড়িয়ে চলো): {avoid_str}\n"
-            f"{rules}\n"
-            "শুধু JSON দাও:\n"
-            '{"topic":"","badge":"টিপস","card_title":"","card_subtitle":"",'
-            '"fb_photo_caption":"","fb_reel_caption":"","yt_title":"","yt_description":""}'
-        )
-        raw = call_gemini([{"parts": [{"text": prompt}]}], fast_mode=False, task_tag="daily_package", max_output_tokens=900)
-        pkg = safe_parse_json(raw)
+        prompt = f"ইঙ্গিত: {topic_hint or 'বাংলাদেশের দর্শকদের জন্য একটি কার্যকর টিপস'}\nআগের টপিক এড়াও: {', '.join(past) if past else 'নেই'}\n{get_compact_rules_and_lessons()}\nশুধু JSON দাও:\n" + '{"topic":"","badge":"টিপস","card_title":"","card_subtitle":"","fb_photo_caption":"","fb_reel_caption":"","yt_title":"","yt_description":""}'
+        pkg = safe_parse_json(call_gemini([{"parts": [{"text": prompt}]}], fast_mode=False, task_tag="daily_package", max_output_tokens=900))
         if not pkg:
             raise Exception("কনটেন্ট JSON তৈরি করা যায়নি।")
-
         topic = pkg.get("topic") or pkg.get("card_title") or "নতুন আপডেট"
         record_past_topic(topic)
-
-        # ১ম ধাপ: Facebook কার্ড (1:1) ও YouTube থাম্বনেইল (16:9) সমান্তরালে তৈরি
-        f_fb_img = SUB_AGENT_POOL.submit(
-            create_styled_card_image,
-            pkg.get("card_title", topic),
-            pkg.get("card_subtitle", ""),
-            pkg.get("badge", "আপডেট"),
-            fb_photo_path,
-            "1:1",
-            ts % 4
-        )
-        f_yt_img = SUB_AGENT_POOL.submit(
-            create_styled_card_image,
-            pkg.get("yt_title", topic),
-            pkg.get("card_subtitle", ""),
-            "YouTube",
-            yt_thumb_path,
-            "16:9",
-            (ts + 1) % 4
-        )
-        f_fb_img.result()
-        f_yt_img.result()
-
-        # ২য় ধাপ: 1:1 রিল ভিডিও তৈরি
+        f_fb = SUB_AGENT_POOL.submit(create_styled_card_image, pkg.get("card_title", topic), pkg.get("card_subtitle", ""), pkg.get("badge", "আপডেট"), fb_photo_path, "1:1", ts % 4)
+        f_yt = SUB_AGENT_POOL.submit(create_styled_card_image, pkg.get("yt_title", topic), pkg.get("card_subtitle", ""), "YouTube", yt_thumb_path, "16:9", (ts + 1) % 4)
+        f_fb.result()
+        f_yt.result()
         create_video_from_image(fb_photo_path, fb_video_path, duration=4.0, aspect_ratio="1:1")
-
-        # টেলিগ্রামে পাঠিয়ে file_id সংগ্রহ
         p_res = send_telegram_photo(chat_id, fb_photo_path, caption=f"📘 Facebook পোস্ট ড্রাফট:\n{pkg.get('fb_photo_caption', '')}")
         v_res = send_telegram_video(chat_id, fb_video_path, caption=f"🎬 1:1 Reel ড্রাফট:\n{pkg.get('fb_reel_caption', '')}")
         t_res = send_telegram_photo(chat_id, yt_thumb_path, caption=f"▶️ YouTube থাম্বনেইল: {pkg.get('yt_title', '')}")
-
         draft_id = f"draft_{ts}"
         PENDING_DRAFTS[draft_id] = {
             "package": pkg,
@@ -1847,19 +1682,7 @@ def generate_daily_content_package(chat_id, topic_hint=""):
             "yt_thumb_file_id": ((t_res or {}).get("result", {}).get("photo") or [{}])[-1].get("file_id"),
             "created_at": time.time()
         }
-
-        keyboard = {
-            "inline_keyboard": [
-                [
-                    {"text": "✅ সব পাবলিশ", "callback_data": f"pub_all:{draft_id}"},
-                    {"text": "📘 শুধু Facebook", "callback_data": f"pub_fb:{draft_id}"}
-                ],
-                [
-                    {"text": "▶️ শুধু YouTube", "callback_data": f"pub_yt:{draft_id}"},
-                    {"text": "🗑 বাতিল", "callback_data": f"pub_cancel:{draft_id}"}
-                ]
-            ]
-        }
+        keyboard = {"inline_keyboard": [[{"text": "✅ সব পাবলিশ", "callback_data": f"pub_all:{draft_id}"}, {"text": "📘 শুধু Facebook", "callback_data": f"pub_fb:{draft_id}"}], [{"text": "▶️ শুধু YouTube", "callback_data": f"pub_yt:{draft_id}"}, {"text": "🗑 বাতিল", "callback_data": f"pub_cancel:{draft_id}"}]]}
         send_telegram_message(chat_id, f"ড্রাফট প্রস্তুত (`{draft_id}`)। নিচের বাটন থেকে অনুমোদন করুন:", reply_markup=keyboard)
     except Exception as e:
         record_error_lesson("Daily_Package", e)
@@ -1867,6 +1690,8 @@ def generate_daily_content_package(chat_id, topic_hint=""):
     finally:
         HEAVY_TASK_LOCK.release()
         free_memory_and_files(fb_photo_path, fb_video_path, yt_thumb_path)
+
+
 # ==========================================
 # ডায়াগনস্টিক ও টোকেন অডিট রিপোর্ট
 # ==========================================
@@ -1874,26 +1699,14 @@ def build_status_report():
     metrics = get_server_metrics()
     fast_models = get_available_gemini_models(fast_mode=True)[:3]
     smart_models = get_available_gemini_models(fast_mode=False)[:3]
-
+    fb_status = "✅ কানেক্টেড" if (FB_PAGE_ID and FB_PAGE_ACCESS_TOKEN) else "❌ কানেক্টেড নয় (টোকেন নেই)"
+    yt_status = "✅ কানেক্টেড" if (YOUTUBE_CLIENT_ID and YOUTUBE_CLIENT_SECRET and YOUTUBE_REFRESH_TOKEN) else "❌ কানেক্টেড নয় (টোকেন নেই)"
     with TELEMETRY_LOCK:
-        total_p = TOKEN_STATS["total_prompt_tokens"]
-        total_o = TOKEN_STATS["total_output_tokens"]
-        cache_hits = TOKEN_STATS["cache_hits"]
-        zero_routes = TOKEN_STATS["zero_token_routes"]
-        by_task = dict(TOKEN_STATS["by_task"])
-
-    top_task = "নেই"
-    if by_task:
-        sorted_tasks = sorted(by_task.items(), key=lambda x: x[1]["prompt"] + x[1]["output"], reverse=True)
-        name, tdata = sorted_tasks[0]
-        top_task = f"{name} ({tdata['prompt'] + tdata['output']} টোকেন)"
-
+        total_p, total_o, cache_hits, zero_routes, by_task = TOKEN_STATS["total_prompt_tokens"], TOKEN_STATS["total_output_tokens"], TOKEN_STATS["cache_hits"], TOKEN_STATS["zero_token_routes"], dict(TOKEN_STATS["by_task"])
+    top_task = f"{sorted(by_task.items(), key=lambda x: x[1]['prompt'] + x[1]['output'], reverse=True)[0][0]}" if by_task else "নেই"
     with MEMORY_LOCK:
-        rules_cnt = len(BOT_MEMORY.get("instructions", []))
-        err_cnt = len(BOT_MEMORY.get("error_lessons", []))
-        topics_cnt = len(BOT_MEMORY.get("past_topics", []))
-        post_time = BOT_MEMORY.get("post_time", DEFAULT_POST_TIME)
-        has_checkpoint = bool(TASK_CHECKPOINTS)
+        rules_cnt, err_cnt, topics_cnt, docs_cnt = len(BOT_MEMORY.get("instructions", [])), len(BOT_MEMORY.get("error_lessons", [])), len(BOT_MEMORY.get("past_topics", [])), len(BOT_MEMORY.get("saved_docs", []))
+        post_time, has_checkpoint = BOT_MEMORY.get("post_time", DEFAULT_POST_TIME), bool(TASK_CHECKPOINTS)
 
     return (
         f"🤖 {SERVER_NAME} ({SERVER_ROLE}) — সিস্টেম রিপোর্ট\n"
@@ -1901,22 +1714,21 @@ def build_status_report():
         f"⏱ চালু আছে: {START_TIME} থেকে\n"
         f"💾 ফ্রি র‍্যাম: {metrics['free_ram_mb']} MB | ডিস্ক: {metrics['free_disk_mb']} MB\n"
         f"📅 ডেইলি পোস্ট সময়: {post_time} (BD Time)\n\n"
+        f"🔗 প্ল্যাটফর্ম কানেকশন:\n"
+        f"• Facebook পেজ: {fb_status}\n"
+        f"• YouTube চ্যানেল: {yt_status}\n"
+        f"• গোডাউনে সেভ করা ই-বুক (PDF): {docs_cnt}টি\n\n"
         f"⚡ দ্রুত মডেল: {', '.join(fast_models) if fast_models else 'খুঁজছে / ফলব্যাক মোড'}\n"
         f"🧠 বুদ্ধিমান মডেল: {', '.join(smart_models) if smart_models else 'খুঁজছে / ফলব্যাক মোড'}\n\n"
         f"📊 টোকেন ও স্পিড অডিট:\n"
-        f"• মোট ইনপুট টোকেন: {total_p}\n"
-        f"• মোট আউটপুট টোকেন: {total_o}\n"
-        f"• ক্যাশ হিট (০ টোকেন): {cache_hits} বার\n"
-        f"• ফাস্ট রাউট (০ টোকেন): {zero_routes} বার\n"
+        f"• মোট ইনপুট টোকেন: {total_p} | আউটপুট: {total_o}\n"
+        f"• ক্যাশ হিট (০ টোকেন): {cache_hits} বার | ফাস্ট রাউট: {zero_routes} বার\n"
         f"• সর্বোচ্চ খরচ: {top_task}\n\n"
         f"🧠 মেমোরি: {rules_cnt}টি নিয়ম | {err_cnt}টি ভুলের শিক্ষা | {topics_cnt}টি অতীত টপিক\n"
         f"📌 পেন্ডিং ড্রাফট: {len(PENDING_DRAFTS)} | চেকপয়েন্ট: {'আছে (/resume)' if has_checkpoint else 'নেই'}"
     )
 
 
-# ==========================================
-# ইন্টেন্ট এক্সিকিউটর ও রিজিউম হ্যান্ডলার
-# ==========================================
 def execute_user_intent(chat_id, intent, original_text):
     action = intent.get("action", "general_task")
     payload = intent.get("clean_payload") or original_text
@@ -1926,6 +1738,16 @@ def execute_user_intent(chat_id, intent, original_text):
         send_telegram_message(chat_id, build_status_report())
         return
 
+    if action == "list_ebooks":
+        with MEMORY_LOCK:
+            docs = list(BOT_MEMORY.get("saved_docs", []))
+        if not docs:
+            send_telegram_message(chat_id, "📚 গোডাউনে এখনো কোনো ই-বুক/PDF সেভ করা নেই। একটি PDF ফাইল ক্যাপশনে বইয়ের নাম লিখে আমাকে পাঠান!")
+            return
+        lines = [f"{i+1}. **{d['title']}** (`{d['id']}`)\n   ফাইল: {d['file_name']}" for i, d in enumerate(docs)]
+        send_telegram_message(chat_id, f"📚 গোডাউনে সংরক্ষিত ই-বুক তালিকা ({len(docs)}টি):\n\n" + "\n\n".join(lines))
+        return
+
     if action == "resume_task":
         with MEMORY_LOCK:
             cp = TASK_CHECKPOINTS.get(str(chat_id))
@@ -1933,10 +1755,8 @@ def execute_user_intent(chat_id, intent, original_text):
             send_telegram_message(chat_id, "ℹ️ রিজিউম করার মতো কোনো অসমাপ্ত কাজ পাওয়া যায়নি।")
             return
         if cp.get("task") == "website":
-            send_telegram_message(chat_id, f"🔄 ওয়েবসাইটের কাজ ধাপ {cp.get('step', 0)} থেকে আবার শুরু করা হচ্ছে...")
+            send_telegram_message(chat_id, f"🔄 ওয়েবসাইটের কাজ ধাপ {cp.get('step', 0)} থেকে আবার শুরু হচ্ছে...")
             SUB_AGENT_POOL.submit(generate_full_website, chat_id, cp["data"].get("request", ""), cp["data"])
-        else:
-            send_telegram_message(chat_id, f"ℹ️ অসমাপ্ত কাজ ({cp.get('task')}) পাওয়া গেছে, কিন্তু অটো-রিজিউম সাপোর্ট নেই।")
         return
 
     if action == "teach_rule":
@@ -1949,11 +1769,7 @@ def execute_user_intent(chat_id, intent, original_text):
         return
 
     if action == "set_schedule":
-        bd_time = convert_foreign_time_to_bd(
-            intent.get("tz_iana", "Asia/Dhaka"),
-            intent.get("hour_24", 20),
-            intent.get("minute", 0)
-        )
+        bd_time = convert_foreign_time_to_bd(intent.get("tz_iana", "Asia/Dhaka"), intent.get("hour_24", 20), intent.get("minute", 0))
         with MEMORY_LOCK:
             BOT_MEMORY["post_time"] = bd_time
         sync_memory_to_channel(note_text=f"পোস্টের সময় পরিবর্তন: {bd_time} BD Time")
@@ -1972,9 +1788,7 @@ def execute_user_intent(chat_id, intent, original_text):
         if not PENDING_DRAFTS:
             send_telegram_message(chat_id, "বর্তমানে কোনো পেন্ডিং ড্রাফট নেই।")
             return
-        latest_draft_id = list(PENDING_DRAFTS.keys())[-1]
-        target = intent.get("publish_target", "all")
-        SUB_AGENT_POOL.submit(publish_approved_draft, chat_id, latest_draft_id, target)
+        SUB_AGENT_POOL.submit(publish_approved_draft, chat_id, list(PENDING_DRAFTS.keys())[-1], intent.get("publish_target", "all"))
         return
 
     if action == "generate_now":
@@ -1996,7 +1810,7 @@ def execute_user_intent(chat_id, intent, original_text):
         ts = int(time.time())
         card_path = f"card_{ts}.png"
         try:
-            create_styled_card_image(payload[:70], "আপনার নির্দেশনা অনুযায়ী তৈরি", "আপডেট", card_path, aspect_ratio=aspect, bg_theme=ts % 4)
+            create_styled_card_image(payload[:70], "আপনার নির্দেশনা অনুযায়ী তৈরি", "আপডেট", card_path, aspect, ts % 4)
             send_telegram_photo(chat_id, card_path, caption=f"✅ তৈরি হয়েছে ({aspect})")
         finally:
             free_memory_and_files(card_path)
@@ -2004,33 +1818,23 @@ def execute_user_intent(chat_id, intent, original_text):
 
     if action == "create_video":
         ts = int(time.time())
-        card_path = f"vcard_{ts}.png"
-        vid_path = f"vid_{ts}.mp4"
+        card_path, vid_path = f"vcard_{ts}.png", f"vid_{ts}.mp4"
         try:
             send_telegram_message(chat_id, "🎬 ভিডিও রেন্ডার হচ্ছে...")
-            create_styled_card_image(payload[:70], "অ্যানিমেটেড ক্লিপ", "ভিডিও", card_path, aspect_ratio=aspect, bg_theme=ts % 4)
+            create_styled_card_image(payload[:70], "অ্যানিমেটেড ক্লিপ", "ভিডিও", card_path, aspect, ts % 4)
             create_video_from_image(card_path, vid_path, duration=4.0, aspect_ratio=aspect)
             send_telegram_video(chat_id, vid_path, caption=f"✅ ভিডিও প্রস্তুত ({aspect})")
         finally:
             free_memory_and_files(card_path, vid_path)
         return
 
-    # সাধারণ প্রশ্ন ও কনভারসেশনাল উত্তর (History সহ)
     send_telegram_action(chat_id, "typing")
-    compact_rules = get_compact_rules_and_lessons()
-    history_ctx = get_compact_chat_history(chat_id)
-    prompt = (
-        f"{compact_rules}\n"
-        f"আগের কথা:\n{history_ctx}\n"
-        f"ইউজারের প্রশ্ন: {normalize_casual_input(original_text)}"
-    )
-    reply = call_gemini(
-        [{"parts": [{"text": prompt}]}],
-        fast_mode=True,
-        enable_web_search=("খবর" in original_text or "আজ" in original_text or "দাম" in original_text),
-        task_tag="general_chat",
-        max_output_tokens=600
-    )
+    fb_state = "কানেক্টেড আছে" if (FB_PAGE_ID and FB_PAGE_ACCESS_TOKEN) else "কানেক্টেড নেই"
+    yt_state = "কানেক্টেড আছে" if (YOUTUBE_CLIENT_ID and YOUTUBE_CLIENT_SECRET and YOUTUBE_REFRESH_TOKEN) else "কানেক্টেড নেই"
+    with MEMORY_LOCK:
+        docs_cnt = len(BOT_MEMORY.get("saved_docs", []))
+    prompt = f"বর্তমান অবস্থা: Facebook পেজ {fb_state}, YouTube চ্যানেল {yt_state}, সেভ করা ই-বুক {docs_cnt}টি।\n{get_compact_rules_and_lessons()}\nআগের কথা:\n{get_compact_chat_history(chat_id)}\nইউজারের প্রশ্ন: {normalize_casual_input(original_text)}"
+    reply = call_gemini([{"parts": [{"text": prompt}]}], fast_mode=True, enable_web_search=("খবর" in original_text or "আজ" in original_text or "দাম" in original_text), task_tag="general_chat", max_output_tokens=600)
     add_chat_turn(chat_id, "Assistant", reply)
     send_telegram_message(chat_id, reply)
 
@@ -2039,27 +1843,16 @@ def process_telegram_update(update):
     if is_duplicate_update(update.get("update_id")):
         return
 
-    # ইনলাইন বাটন (Callback Query)
     if "callback_query" in update:
         cq = update["callback_query"]
-        cq_id = cq.get("id")
         data = cq.get("data", "")
         chat_id = (cq.get("message") or {}).get("chat", {}).get("id")
-
-        if TELEGRAM_TOKEN and cq_id:
+        if TELEGRAM_TOKEN and cq.get("id"):
             try:
-                HTTP.post(
-                    f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/answerCallbackQuery",
-                    json={"callback_query_id": cq_id, "text": "কমান্ড গ্রহণ করা হয়েছে..."},
-                    timeout=(5, 10)
-                )
+                HTTP.post(f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/answerCallbackQuery", json={"callback_query_id": cq["id"], "text": "কমান্ড গ্রহণ করা হয়েছে..."}, timeout=(5, 10))
             except Exception:
                 pass
-
-        if not is_authorized_user(chat_id):
-            return
-
-        if ":" in data:
+        if is_authorized_user(chat_id) and ":" in data:
             cmd, draft_id = data.split(":", 1)
             if cmd == "pub_all":
                 SUB_AGENT_POOL.submit(publish_approved_draft, chat_id, draft_id, "all")
@@ -2075,13 +1868,29 @@ def process_telegram_update(update):
     msg = update.get("message") or update.get("edited_message")
     if not msg:
         return
-
     chat_id = (msg.get("chat") or {}).get("id")
     if not is_authorized_user(chat_id):
         send_telegram_message(chat_id, "⛔ এই বটটি শুধুমাত্র অনুমোদিত অ্যাডমিনের জন্য।")
         return
 
-    # ছবি আপলোড হলে মনে রাখা
+    # ✅ নতুন: টেলিগ্রামে PDF/ডকুমেন্ট পাঠালে গোডাউনে ই-বুক হিসেবে সেভ করা
+    if "document" in msg:
+        doc = msg["document"]
+        file_id = doc.get("file_id")
+        file_name = doc.get("file_name", "ebook.pdf")
+        caption = (msg.get("caption") or "").strip()
+        archive_file_to_channel(file_id, "document", caption or file_name)
+        entry = register_ebook_in_memory(file_id, file_name, caption)
+        send_telegram_message(
+            chat_id,
+            f"📚 ই-বুকটি গোডাউনে সফলভাবে সেভ করা হয়েছে!\n"
+            f"• শিরোনাম: {entry['title']}\n"
+            f"• ফাইল: {entry['file_name']}\n"
+            f"• ID: `{entry['id']}`\n\n"
+            f"এখন ফেসবুক পোস্টে কেউ এই বইটি চাইলে (বাংলা/ইংরেজি/বাংলিশ) বট নিজে থেকেই ইনবক্সে পাঠিয়ে দেবে!"
+        )
+        return
+
     if "photo" in msg:
         file_id = msg["photo"][-1]["file_id"]
         caption = (msg.get("caption") or "").strip()
@@ -2089,21 +1898,17 @@ def process_telegram_update(update):
         archive_file_to_channel(file_id, "photo", caption)
         if caption:
             add_chat_turn(chat_id, "User", f"[ছবি পাঠিয়েছে] {caption}")
-            intent = analyze_user_intent(caption, chat_id=chat_id)
-            execute_user_intent(chat_id, intent, caption)
+            execute_user_intent(chat_id, analyze_user_intent(caption, chat_id=chat_id), caption)
         else:
-            send_telegram_message(chat_id, "📸 ছবিটি সংরক্ষিত হয়েছে! এটি Facebook-এ পোস্ট করতে চাইলে লিখুন: \"পোস্ট করো\"।")
+            send_telegram_message(chat_id, "📸 ছবিটি সংরক্ষিত হয়েছে! Facebook-এ পোস্ট করতে লিখুন: \"পোস্ট করো\"।")
         return
 
-    # ভয়েস মেসেজ (বাংলা / ইংরেজি / বাংলিশ)
     user_text = (msg.get("text") or "").strip()
     if "voice" in msg and not user_text:
         send_telegram_action(chat_id, "typing")
-        ts = int(time.time())
-        ogg_path = f"voice_{ts}.ogg"
+        ogg_path = f"voice_{int(time.time())}.ogg"
         try:
-            voice_bytes = download_telegram_file(msg["voice"]["file_id"], ogg_path)
-            user_text = transcribe_telegram_voice(voice_bytes)
+            user_text = transcribe_telegram_voice(download_telegram_file(msg["voice"]["file_id"], ogg_path))
             send_telegram_message(chat_id, f"🎙 যা শুনলাম: {user_text}")
         except Exception as e:
             send_telegram_message(chat_id, f"❌ ভয়েস বুঝতে সমস্যা হয়েছে: {e}")
@@ -2114,7 +1919,6 @@ def process_telegram_update(update):
     if not user_text:
         return
 
-    # স্পেশাল কমান্ড
     if user_text.startswith("/reset_cache"):
         RESPONSE_CACHE.clear()
         with QUARANTINE_LOCK:
@@ -2127,21 +1931,20 @@ def process_telegram_update(update):
         send_telegram_message(
             chat_id,
             "👋 স্বাগতম! আমি আপনার স্বয়ংক্রিয় AI এজেন্ট।\n"
-            "বাংলা, ইংরেজি, বাংলিশ বা ভয়েসে যা খুশি বলুন—আমি বুঝে কাজ করব।\n\n"
-            "• `/diag` বা `স্ট্যাটাস` — টোকেন ও স্পিড রিপোর্ট\n"
-            "• `/resume` — মাঝপথে থেমে যাওয়া কাজ শুরু\n"
-            "• `/reset_cache` — ক্যাশ ও মডেল রিফ্রেশ"
+            "• যেকোনো **PDF ফাইল** ক্যাপশনসহ পাঠালে সেটি গোডাউনে সেভ থাকবে এবং Facebook কমেন্ট থেকে অটো ইনবক্সে যাবে।\n"
+            "• `/ebooks` — গোডাউনে সেভ করা ই-বুক তালিকা\n"
+            "• `/diag` বা `স্ট্যাটাস` — টোকেন ও কানেকশন রিপোর্ট\n"
+            "• `/resume` — মাঝপথে থেমে যাওয়া কাজ শুরু"
         )
         return
 
     send_telegram_action(chat_id, "typing")
     add_chat_turn(chat_id, "User", user_text)
-    intent = analyze_user_intent(user_text, chat_id=chat_id)
-    execute_user_intent(chat_id, intent, user_text)
+    execute_user_intent(chat_id, analyze_user_intent(user_text, chat_id=chat_id), user_text)
 
 
 # ==========================================
-# ব্যাকগ্রাউন্ড লুপসমূহ (ডেইলি শিডিউলার ও ফেইলড পোস্ট অটো-রিট্রাই)
+# ব্যাকগ্রাউন্ড লুপসমূহ ও Flask ওয়েব রুট
 # ==========================================
 def background_scheduler_loop():
     global LAST_TRIGGERED_STAMP
@@ -2150,9 +1953,7 @@ def background_scheduler_loop():
         try:
             now_bd = datetime.now(bd_tz)
             stamp = now_bd.strftime("%Y-%m-%d %H:%M")
-            target_time = BOT_MEMORY.get("post_time", DEFAULT_POST_TIME)
-
-            if ADMIN_CHAT_ID and now_bd.strftime("%H:%M") == target_time and LAST_TRIGGERED_STAMP != stamp:
+            if ADMIN_CHAT_ID and now_bd.strftime("%H:%M") == BOT_MEMORY.get("post_time", DEFAULT_POST_TIME) and LAST_TRIGGERED_STAMP != stamp:
                 LAST_TRIGGERED_STAMP = stamp
                 SUB_AGENT_POOL.submit(generate_daily_content_package, ADMIN_CHAT_ID, "আজকের সেরা আপডেট")
         except Exception as e:
@@ -2173,31 +1974,18 @@ def background_retry_loop():
                     elif item["retries"] < 2:
                         remaining.append(item)
                 FAILED_PUBLISH_QUEUE[:] = remaining
-
             for item in due_items:
                 item["retries"] += 1
                 if item["type"] == "fb_saved_photo":
-                    post_saved_photo_to_facebook(
-                        item["chat_id"],
-                        item["payload"]["file_id"],
-                        item["payload"].get("instruction", "")
-                    )
+                    post_saved_photo_to_facebook(item["chat_id"], item["payload"]["file_id"], item["payload"].get("instruction", ""))
         except Exception as e:
             print(f"অটো-রিট্রাই লুপ ত্রুটি: {e}")
         time.sleep(60)
 
 
-# ==========================================
-# Flask ওয়েব রুট ও ওয়েবহুক এন্ডপয়েন্ট
-# ==========================================
 @app.route("/", methods=["GET"])
 def home():
-    return jsonify({
-        "status": "running",
-        "server": SERVER_NAME,
-        "role": SERVER_ROLE,
-        "start_time": START_TIME
-    })
+    return jsonify({"status": "running", "server": SERVER_NAME, "role": SERVER_ROLE, "start_time": START_TIME})
 
 
 @app.route("/health", methods=["GET"])
@@ -2218,10 +2006,7 @@ def worker_execute():
     data = request.get_json(silent=True) or {}
     if data.get("secret") != WORKER_SECRET:
         return jsonify({"error": "unauthorized"}), 403
-    task_type = data.get("task_type")
-    chat_id = data.get("chat_id")
-    payload = data.get("payload", "")
-
+    task_type, chat_id, payload = data.get("task_type"), data.get("chat_id"), data.get("payload", "")
     if task_type == "generate_now":
         SUB_AGENT_POOL.submit(generate_daily_content_package, chat_id, payload)
     elif task_type == "create_carousel":
@@ -2231,21 +2016,22 @@ def worker_execute():
     return jsonify({"ok": True, "server": SERVER_NAME})
 
 
+@app.route("/webhook", methods=["POST"])
 @app.route("/telegram/<token>", methods=["POST"])
-def telegram_webhook_with_token(token=None):
+def telegram_webhook(token=None):
     update = request.get_json(silent=True) or {}
     SUB_AGENT_POOL.submit(process_telegram_update, update)
     return jsonify({"ok": True})
-    
+
+
 @app.route("/fb_webhook", methods=["GET", "POST"])
 def facebook_webhook():
     if request.method == "GET":
-        mode = request.args.get("hub.mode")
-        token = request.args.get("hub.verify_token")
-        challenge = request.args.get("hub.challenge")
-        if mode == "subscribe" and token == FB_VERIFY_TOKEN:
-            return challenge, 200
+        if request.args.get("hub.mode") == "subscribe" and request.args.get("hub.verify_token") == FB_VERIFY_TOKEN:
+            return request.args.get("hub.challenge"), 200
         return "Forbidden", 403
+    payload = request.get_json(silent=True) or {}
+    SUB_AGENT_POOL.submit(handle_facebook_webhook_event, payload)
     return "EVENT_RECEIVED", 200
 
 
@@ -2261,5 +2047,4 @@ def startup_init():
 startup_init()
 
 if __name__ == "__main__":
-    port = int(os.environ.get("PORT", 10000))
-    app.run(host="0.0.0.0", port=port, threaded=True)
+    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 10000)), threaded=True)
