@@ -9,3 +9,4 @@ reportlab
 pytz
 gunicorn
 edge-tts
+gradio_client>=1.0.0
