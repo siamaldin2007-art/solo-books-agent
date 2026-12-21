@@ -1,5 +1,6 @@
 flask
 requests
+urllib3
 numpy
 pillow
 moviepy==1.0.3
@@ -7,3 +8,4 @@ PyMuPDF
 reportlab
 pytz
 gunicorn
+edge-tts
