@@ -2231,13 +2231,12 @@ def worker_execute():
     return jsonify({"ok": True, "server": SERVER_NAME})
 
 
-@app.route("/webhook", methods=["POST"])
-def telegram_webhook():
+@app.route("/telegram/<token>", methods=["POST"])
+def telegram_webhook_with_token(token=None):
     update = request.get_json(silent=True) or {}
     SUB_AGENT_POOL.submit(process_telegram_update, update)
     return jsonify({"ok": True})
-
-
+    
 @app.route("/fb_webhook", methods=["GET", "POST"])
 def facebook_webhook():
     if request.method == "GET":
