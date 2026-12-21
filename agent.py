@@ -1,9 +1,9 @@
 import os
-import io
 import re
 import gc
 import time
 import json
+import random
 import asyncio
 import hashlib
 import zipfile
@@ -50,9 +50,17 @@ app = Flask(__name__)
 # ==========================================
 HEAVY_TASK_LOCK = threading.Semaphore(1)
 MEMORY_LOCK = threading.Lock()
+STATE_LOCK = threading.Lock()
 TELEMETRY_LOCK = threading.Lock()
 UPDATE_GUARD_LOCK = threading.Lock()
+POLLINATIONS_LOCK = threading.Lock()
 SUB_AGENT_POOL = ThreadPoolExecutor(max_workers=6)
+
+MAX_PENDING_DRAFTS = 120
+MAX_WEBSITE_PREVIEWS = 60
+MAX_RESPONSE_CACHE = 400
+DRAFT_TTL_SECONDS = 86400
+LAST_POLLINATIONS_CALL = 0.0
 
 
 def free_memory_and_files(*file_paths):
@@ -68,9 +76,10 @@ def free_memory_and_files(*file_paths):
 def create_resilient_session():
     session = requests.Session()
     retry_strategy = Retry(
-        total=3, backoff_factor=1.2,
+        total=3,
+        backoff_factor=1.2,
         status_forcelist=[500, 502, 503, 504],
-        allowed_methods=["HEAD", "GET", "POST", "PUT", "OPTIONS"]
+        allowed_methods=["HEAD", "GET", "POST", "PUT", "OPTIONS"],
     )
     adapter = HTTPAdapter(max_retries=retry_strategy, pool_connections=25, pool_maxsize=25)
     session.mount("https://", adapter)
@@ -84,6 +93,7 @@ HTTP = create_resilient_session()
 # Environment Variables
 # ==========================================
 TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN")
+TELEGRAM_WEBHOOK_SECRET = os.environ.get("TELEGRAM_WEBHOOK_SECRET", "")
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY")
 OPENROUTER_API_KEY = os.environ.get("OPENROUTER_API_KEY")
 GROQ_API_KEY = os.environ.get("GROQ_API_KEY")
@@ -131,6 +141,7 @@ BOT_MEMORY = {
     "instructions": [],
     "error_lessons": [],
     "past_topics": [],
+    "upcoming_books": [],
     "page_symbol_file_id": None,
     "saved_docs": [],
     "deployed_sites": [],
@@ -148,17 +159,74 @@ BOT_MEMORY = {
         "voice_us_female": "en-US-AriaNeural",
         "voice_bn_male": "bn-BD-PradeepNeural",
         "voice_bn_female": "bn-BD-NabanitaNeural",
-        "image_provider": "pollinations"
+        "image_provider": "pollinations",
     },
     "post_time": DEFAULT_POST_TIME,
-    "timezone_note": "Bangladesh Time (Asia/Dhaka)"
+    "timezone_note": "Bangladesh Time (Asia/Dhaka)",
 }
+
+SCENE_ENVIRONMENTS = [
+    "cozy sunlit bookstore in Dhaka with wooden shelves and warm daylight",
+    "quiet university campus courtyard under green trees in the morning",
+    "modern minimalist cafe corner with laptops and books",
+    "peaceful apartment balcony with potted plants during golden hour",
+    "calm public library reading table with notebooks and lamp glow",
+    "clean modern office break area with large glass windows",
+]
+
+CHARACTER_PAIRS = [
+    {
+        "a_name": "তানহা",
+        "a_gender": "female",
+        "a_look": "young Bangladeshi woman in pastel salwar kameez",
+        "b_name": "রাফি",
+        "b_gender": "male",
+        "b_look": "young Bangladeshi man with glasses and navy shirt",
+    },
+    {
+        "a_name": "সুমনা",
+        "a_gender": "female",
+        "a_look": "Bangladeshi university student woman holding a notebook, teal kurti",
+        "b_name": "নাঈম",
+        "b_gender": "male",
+        "b_look": "young Bangladeshi entrepreneur man in casual olive jacket",
+    },
+    {
+        "a_name": "ফারিয়া",
+        "a_gender": "female",
+        "a_look": "young Bangladeshi professional woman in cream blazer",
+        "b_name": "সাকিব",
+        "b_gender": "male",
+        "b_look": "young Bangladeshi reader man in casual panjabi",
+    },
+]
+
+LOCAL_DIALOGUE_TEMPLATES = [
+    (
+        "সিদ্ধান্ত নিতে দেরি হওয়া",
+        "তানহা", "female", "রাফি", "male",
+        "কাজে নামার আগে এত ভয় আর দ্বিধা লাগে কেন?",
+        "ছোট ধাপ দিয়ে শুরু করো। Solo Books পেজ ফলো করলে সহজ সমাধান পাবে।",
+    ),
+    (
+        "মনোযোগ ও অভ্যাস",
+        "সুমনা", "female", "নাঈম", "male",
+        "পড়া বা কাজে মন বসাতে পারছি না, কী করব?",
+        "প্রতিদিন ১০ মিনিটের অভ্যাস গড়ো। Solo Books-এর গাইড পেজ ফলো করে রাখো।",
+    ),
+    (
+        "আত্মবিশ্বাসের ঘাটতি",
+        "ফারিয়া", "female", "সাকিব", "male",
+        "নিজের ওপর ভরসা হারিয়ে ফেললে ঘুরে দাঁড়াব কীভাবে?",
+        "নিজের প্রতি সদয় হও আর ছোট জয়গুলো টুকে রাখো। Solo Books পেজে যুক্ত থাকো।",
+    ),
+]
 
 PENDING_DRAFTS = {}
 LAST_USER_PHOTO = {}
 WEBSITE_PREVIEWS = {}
-PROCESSED_UPDATES = deque(maxlen=250)
-PROCESSED_FB_COMMENTS = deque(maxlen=300)
+PROCESSED_UPDATES = deque(maxlen=500)
+PROCESSED_FB_COMMENTS = deque(maxlen=500)
 LAST_ALERT_TIME = {}
 
 LAST_TRIGGERED_STAMP = None
@@ -169,6 +237,53 @@ QUARANTINED_MODELS = {}
 QUARANTINE_LOCK = threading.Lock()
 RESPONSE_CACHE = {}
 CACHE_TTL_SECONDS = 1800
+STARTUP_DONE = False
+STARTUP_LOCK = threading.Lock()
+
+
+def _prune_mapping(mapping, max_items, ttl_seconds=None, ts_key="created_at"):
+    now = time.time()
+    if ttl_seconds is not None:
+        expired = [k for k, v in mapping.items() if isinstance(v, dict) and (now - v.get(ts_key, now)) > ttl_seconds]
+        for k in expired:
+            mapping.pop(k, None)
+    while len(mapping) > max_items:
+        mapping.pop(next(iter(mapping)), None)
+
+
+def set_draft(draft_id, draft_data):
+    with STATE_LOCK:
+        _prune_mapping(PENDING_DRAFTS, MAX_PENDING_DRAFTS, DRAFT_TTL_SECONDS)
+        draft_data["created_at"] = time.time()
+        PENDING_DRAFTS[draft_id] = draft_data
+
+
+def get_draft(draft_id):
+    with STATE_LOCK:
+        _prune_mapping(PENDING_DRAFTS, MAX_PENDING_DRAFTS, DRAFT_TTL_SECONDS)
+        return PENDING_DRAFTS.get(draft_id)
+
+
+def pop_draft(draft_id):
+    with STATE_LOCK:
+        return PENDING_DRAFTS.pop(draft_id, None)
+
+
+def set_website_preview(site_id, site_data):
+    with STATE_LOCK:
+        _prune_mapping(WEBSITE_PREVIEWS, MAX_WEBSITE_PREVIEWS, DRAFT_TTL_SECONDS)
+        site_data["created_at"] = time.time()
+        WEBSITE_PREVIEWS[site_id] = site_data
+
+
+def get_website_preview(site_id):
+    with STATE_LOCK:
+        return WEBSITE_PREVIEWS.get(site_id)
+
+
+def get_latest_website_id():
+    with STATE_LOCK:
+        return next(reversed(WEBSITE_PREVIEWS)) if WEBSITE_PREVIEWS else None
 
 
 def get_all_fb_pages():
@@ -202,13 +317,15 @@ def get_all_yt_channels():
         mem_ch = list(BOT_MEMORY.get("yt_channels", []))
     for c in mem_ch:
         rt = str(c.get("refresh_token", "")).strip()
-        if rt and rt not in seen:
+        cid = (c.get("client_id") or YOUTUBE_CLIENT_ID or "").strip()
+        csec = (c.get("client_secret") or YOUTUBE_CLIENT_SECRET or "").strip()
+        if rt and cid and csec and rt not in seen:
             seen.add(rt)
             channels.append({
                 "name": c.get("name") or f"YT Channel {len(channels)+1}",
-                "client_id": c.get("client_id") or YOUTUBE_CLIENT_ID,
-                "client_secret": c.get("client_secret") or YOUTUBE_CLIENT_SECRET,
-                "refresh_token": rt
+                "client_id": cid,
+                "client_secret": csec,
+                "refresh_token": rt,
             })
     if YT_CHANNELS_JSON:
         try:
@@ -216,22 +333,24 @@ def get_all_yt_channels():
             if isinstance(env_list, list):
                 for c in env_list:
                     rt = str(c.get("refresh_token", "")).strip()
-                    if rt and rt not in seen:
+                    cid = (c.get("client_id") or YOUTUBE_CLIENT_ID or "").strip()
+                    csec = (c.get("client_secret") or YOUTUBE_CLIENT_SECRET or "").strip()
+                    if rt and cid and csec and rt not in seen:
                         seen.add(rt)
                         channels.append({
                             "name": c.get("name") or f"YT Channel {len(channels)+1}",
-                            "client_id": c.get("client_id") or YOUTUBE_CLIENT_ID,
-                            "client_secret": c.get("client_secret") or YOUTUBE_CLIENT_SECRET,
-                            "refresh_token": rt
+                            "client_id": cid,
+                            "client_secret": csec,
+                            "refresh_token": rt,
                         })
         except Exception:
             pass
     if YOUTUBE_CLIENT_ID and YOUTUBE_CLIENT_SECRET and YOUTUBE_REFRESH_TOKEN and YOUTUBE_REFRESH_TOKEN.strip() not in seen:
         channels.append({
             "name": "Default YT Channel",
-            "client_id": YOUTUBE_CLIENT_ID,
-            "client_secret": YOUTUBE_CLIENT_SECRET,
-            "refresh_token": YOUTUBE_REFRESH_TOKEN.strip()
+            "client_id": YOUTUBE_CLIENT_ID.strip(),
+            "client_secret": YOUTUBE_CLIENT_SECRET.strip(),
+            "refresh_token": YOUTUBE_REFRESH_TOKEN.strip(),
         })
     return channels
 
@@ -258,15 +377,20 @@ def find_target_yt_channel(name_hint=""):
 
 def send_critical_alert(source, message):
     now = time.time()
-    if now - LAST_ALERT_TIME.get(source, 0) < 600:
-        return
-    LAST_ALERT_TIME[source] = now
+    with STATE_LOCK:
+        if now - LAST_ALERT_TIME.get(source, 0) < 600:
+            return
+        LAST_ALERT_TIME[source] = now
     if ADMIN_CHAT_ID:
-        send_telegram_message(ADMIN_CHAT_ID, f"🚨 **জরুরি অ্যালার্ট ({source})**\n\n{message}")
+        send_telegram_message(ADMIN_CHAT_ID, f"🚨 জরুরি অ্যালার্ট ({source})\n\n{message}")
 
 
 def _github_headers():
-    return {"Authorization": f"token {GITHUB_TOKEN}", "Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"}
+    return {
+        "Authorization": f"token {GITHUB_TOKEN}",
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+    }
 
 
 def github_upload_file(repo_name, file_path, content_bytes, commit_message="Auto update by Solo Books Agent"):
@@ -303,19 +427,12 @@ def github_read_file(repo_name, file_path):
 
 
 def trigger_github_youtube_render(topic, scenes_data):
-    """Render ফ্রি সার্ভার বাঁচিয়ে GitHub Actions-এ ১০-২০ মিনিটের বড় YouTube ভিডিও রেন্ডার করতে সিগন্যাল পাঠায়"""
     if not (GITHUB_TOKEN and GITHUB_USERNAME and GITHUB_PRIVATE_REPO):
-        return False, "GitHub কনফিগারেশন (GITHUB_TOKEN / GITHUB_USERNAME / GITHUB_PRIVATE_REPO) সেট করা নেই।"
+        return False, "GitHub কনফিগারেশন সেট করা নেই।"
     try:
         clean_repo = GITHUB_PRIVATE_REPO.strip().split("/")[-1]
         url = f"https://api.github.com/repos/{GITHUB_USERNAME}/{clean_repo}/dispatches"
-        payload = {
-            "event_type": "render-youtube",
-            "client_payload": {
-                "topic": topic,
-                "scenes": scenes_data
-            }
-        }
+        payload = {"event_type": "render-youtube", "client_payload": {"topic": topic, "scenes": scenes_data}}
         res = HTTP.post(url, headers=_github_headers(), json=payload, timeout=(10, 25))
         if res.status_code in (200, 201, 204):
             return True, "GitHub Actions-এ রেন্ডারিং শুরু হয়েছে!"
@@ -348,19 +465,21 @@ def load_memory_from_github():
                     BOT_MEMORY.update(loaded)
                     reg_default.update(BOT_MEMORY.get("model_registry", {}))
                     BOT_MEMORY["model_registry"] = reg_default
-                    for k in ("error_lessons", "instructions", "past_topics", "saved_docs", "deployed_sites", "video_series", "performance_notes", "fb_pages", "yt_channels"):
+                    for k in ("error_lessons", "instructions", "past_topics", "upcoming_books", "saved_docs", "deployed_sites", "video_series", "performance_notes", "fb_pages", "yt_channels"):
                         BOT_MEMORY.setdefault(k, [])
                 return True
     except Exception:
         pass
     return False
+
+
 def deploy_website_to_github_pages(chat_id, site_id, custom_slug=""):
-    site = WEBSITE_PREVIEWS.get(site_id)
+    site = get_website_preview(site_id)
     if not site:
         send_telegram_message(chat_id, "❌ এই ওয়েবসাইটটির প্রিভিউ পাওয়া যায়নি বা মেয়াদ শেষ হয়েছে।")
         return
     if not (GITHUB_TOKEN and GITHUB_USERNAME and GITHUB_PAGES_REPO):
-        send_telegram_message(chat_id, "⚠️ GitHub Pages ডিপ্লয়ের জন্য Render-এ `GITHUB_TOKEN`, `GITHUB_USERNAME`, এবং `GITHUB_PAGES_REPO` সেট করুন।")
+        send_telegram_message(chat_id, "⚠️ GitHub Pages ডিপ্লয়ের জন্য GITHUB_TOKEN, GITHUB_USERNAME এবং GITHUB_PAGES_REPO সেট করুন।")
         return
     slug = re.sub(r"[^a-z0-9-]", "-", (custom_slug or site_id).lower()).strip("-") or site_id
     html_bytes = site["html"].encode("utf-8")
@@ -371,7 +490,11 @@ def deploy_website_to_github_pages(chat_id, site_id, custom_slug=""):
         clean_pages = GITHUB_PAGES_REPO.strip().split("/")[-1]
         live_url = f"https://{GITHUB_USERNAME}.github.io/{clean_pages}/{slug}/"
         with MEMORY_LOCK:
-            BOT_MEMORY.setdefault("deployed_sites", []).append({"slug": slug, "url": live_url, "deployed_at": datetime.now(pytz.timezone("Asia/Dhaka")).strftime("%Y-%m-%d %H:%M")})
+            BOT_MEMORY.setdefault("deployed_sites", []).append({
+                "slug": slug,
+                "url": live_url,
+                "deployed_at": datetime.now(pytz.timezone("Asia/Dhaka")).strftime("%Y-%m-%d %H:%M"),
+            })
         sync_memory_to_channel(note_text=f"🌐 নতুন ওয়েবসাইট ডিপ্লয়: {live_url}")
         send_telegram_message(chat_id, f"✅ ওয়েবসাইট GitHub Pages-এ পাবলিশ হয়েছে!\n\n🌐 লাইভ লিংক:\n{live_url}")
     else:
@@ -385,7 +508,7 @@ def save_video_series_episode(series_name, part_num, current_title, summary, nex
         "title": current_title.strip()[:120],
         "summary": summary.strip()[:300],
         "next_part_topic": next_part_topic.strip()[:250],
-        "created_at": datetime.now(pytz.timezone("Asia/Dhaka")).strftime("%Y-%m-%d %H:%M")
+        "created_at": datetime.now(pytz.timezone("Asia/Dhaka")).strftime("%Y-%m-%d %H:%M"),
     }
     with MEMORY_LOCK:
         BOT_MEMORY.setdefault("video_series", []).append(entry)
@@ -469,7 +592,7 @@ def get_compact_rules_and_lessons():
 def ensure_bangla_fonts():
     fonts = {
         FONT_PATH: "https://github.com/googlefonts/noto-fonts/raw/main/hinted/ttf/NotoSansBengali/NotoSansBengali-Bold.ttf",
-        FONT_REGULAR_PATH: "https://github.com/googlefonts/noto-fonts/raw/main/hinted/ttf/NotoSansBengali/NotoSansBengali-Regular.ttf"
+        FONT_REGULAR_PATH: "https://github.com/googlefonts/noto-fonts/raw/main/hinted/ttf/NotoSansBengali/NotoSansBengali-Regular.ttf",
     }
     for path, url in fonts.items():
         if not os.path.exists(path) or os.path.getsize(path) < 10000:
@@ -558,7 +681,7 @@ def _call_openai_compatible(base_url, api_key, model_name, prompt_text, system_i
         base_url.rstrip("/") + "/chat/completions",
         headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
         json={"model": model_name, "messages": [{"role": "system", "content": system_instruction}, {"role": "user", "content": prompt_text}]},
-        timeout=(15, 90)
+        timeout=(15, 90),
     )
     if res.status_code in (402, 403, 429):
         quarantine_model(model_name, res.status_code)
@@ -570,20 +693,43 @@ def call_free_no_key_ai(prompt_text, system_instruction=STRICT_SYSTEM_PROMPT):
     res = HTTP.post(
         "https://text.pollinations.ai/",
         json={"messages": [{"role": "system", "content": system_instruction}, {"role": "user", "content": prompt_text}], "model": "openai"},
-        timeout=(15, 90)
+        timeout=(15, 90),
     )
     if res.status_code == 200 and res.text.strip():
         return res.text.strip()
     raise Exception("ফ্রি কি-বিহীন AI থেকে উত্তর পাওয়া যায়নি।")
 
 
+def build_local_fallback_package(topic_hint=""):
+    topic, a_name, a_gen, b_name, b_gen, q_bn, ans_bn = random.choice(LOCAL_DIALOGUE_TEMPLATES)
+    env = random.choice(SCENE_ENVIRONMENTS)
+    title = topic_hint.strip()[:50] or topic
+    return {
+        "topic": title,
+        "badge": "Solo Books শিক্ষা",
+        "card_title": title,
+        "card_subtitle": "ছোট অভ্যাসেই বড় বদল। পেজটি ফলো করুন।",
+        "image_prompt_en": f"1:1 comic illustration of Bangladeshi youth discussing in {env}, no text",
+        "video_prompt_en": f"10-second 1:1 scene in {env}, no text",
+        "dialogue_scenes": [
+            {"speaker_name": a_name, "gender": a_gen, "dialogue_bn": q_bn, "image_prompt_en": f"Close-up 1:1 portrait in {env}, no text"},
+            {"speaker_name": b_name, "gender": b_gen, "dialogue_bn": ans_bn, "image_prompt_en": f"Close-up 1:1 portrait in {env}, no text"},
+        ],
+        "fb_reel_caption": f"{title} — সহজ সমাধান ও নিয়মিত আপডেটের জন্য Solo Books পেজ ফলো করুন! #SoloBooks #BanglaReels #SelfGrowth #Mindset #Books",
+        "fb_photo_caption": f"{title} নিয়ে আজকের আলোচনা। নতুন বই ও গাইডের জন্য Solo Books ফলো করুন। #SoloBooks #BanglaBooks",
+        "yt_title": f"{title} | Solo Books",
+        "yt_description": f"{title} — বাংলায় সংক্ষিপ্ত আলোচনা ও সমাধান।",
+    }
+
+
 def call_gemini(contents, system_instruction=STRICT_SYSTEM_PROMPT, fast_mode=True, enable_web_search=False, task_tag="general", max_output_tokens=None):
     cache_key = None
     if not any("inline_data" in p for item in contents for p in item.get("parts", [])):
         cache_key = hashlib.md5(json.dumps({"sys": system_instruction, "c": contents, "f": fast_mode}, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
-        entry = RESPONSE_CACHE.get(cache_key)
-        if entry and (time.time() - entry["ts"]) <= CACHE_TTL_SECONDS:
-            return entry["reply"]
+        with STATE_LOCK:
+            entry = RESPONSE_CACHE.get(cache_key)
+            if entry and (time.time() - entry["ts"]) <= CACHE_TTL_SECONDS:
+                return entry["reply"]
 
     prompt_str = "\n".join(p["text"] for item in contents for p in item.get("parts", []) if "text" in p).strip()
     reg = BOT_MEMORY.get("model_registry", {})
@@ -613,7 +759,9 @@ def call_gemini(contents, system_instruction=STRICT_SYSTEM_PROMPT, fast_mode=Tru
                 if parts:
                     reply = "\n".join(parts).strip()
                     if cache_key:
-                        RESPONSE_CACHE[cache_key] = {"reply": reply, "ts": time.time()}
+                        with STATE_LOCK:
+                            _prune_mapping(RESPONSE_CACHE, MAX_RESPONSE_CACHE, CACHE_TTL_SECONDS, "ts")
+                            RESPONSE_CACHE[cache_key] = {"reply": reply, "ts": time.time()}
                     return reply
             except Exception as e:
                 last_err = e
@@ -648,6 +796,8 @@ def call_gemini(contents, system_instruction=STRICT_SYSTEM_PROMPT, fast_mode=Tru
         except Exception as e:
             last_err = e
 
+    if task_tag == "daily_package":
+        return json.dumps(build_local_fallback_package(prompt_str[:40]), ensure_ascii=False)
     raise Exception(f"সব AI প্রোভাইডার ব্যর্থ হয়েছে। ত্রুটি: {last_err}")
 
 
@@ -665,7 +815,13 @@ def transcribe_voice_message(audio_path, mime_type="audio/ogg"):
             for w_model in ("whisper-large-v3-turbo", "whisper-large-v3"):
                 try:
                     with open(target_path, "rb") as af:
-                        res = HTTP.post("https://api.groq.com/openai/v1/audio/transcriptions", headers={"Authorization": f"Bearer {GROQ_API_KEY}"}, files={"file": ("voice.mp3" if target_mime == "audio/mp3" else os.path.basename(target_path), af, target_mime)}, data={"model": w_model, "language": "bn"}, timeout=(15, 60))
+                        res = HTTP.post(
+                            "https://api.groq.com/openai/v1/audio/transcriptions",
+                            headers={"Authorization": f"Bearer {GROQ_API_KEY}"},
+                            files={"file": ("voice.mp3" if target_mime == "audio/mp3" else os.path.basename(target_path), af, target_mime)},
+                            data={"model": w_model, "language": "bn"},
+                            timeout=(15, 60),
+                        )
                     if res.status_code == 200:
                         txt = (res.json().get("text") or "").strip()
                         if txt:
@@ -703,7 +859,7 @@ def run_topic_research(chat_id, niche_hint=""):
     )
     try:
         report = call_gemini([{"parts": [{"text": prompt}]}], system_instruction=STRICT_SYSTEM_PROMPT, fast_mode=False, enable_web_search=True, max_output_tokens=1000)
-        send_telegram_message(chat_id, f"🔍 **টপিক ও অডিয়েন্স রিসার্চ রিপোর্ট**\n━━━━━━━━━━━━━━━━━━\n{report}")
+        send_telegram_message(chat_id, f"🔍 টপিক ও অডিয়েন্স রিসার্চ রিপোর্ট\n━━━━━━━━━━━━━━━━━━\n{report}")
     except Exception as e:
         send_telegram_message(chat_id, f"❌ রিসার্চ রিপোর্ট তৈরিতে সমস্যা: {e}")
 
@@ -719,6 +875,8 @@ def safe_parse_json(raw_text, default=None):
         return json.loads(match.group(0))
     except Exception:
         return default
+
+
 def verify_content_uniqueness_and_policy(topic_title, caption=""):
     warnings = []
     banned_words = ["hack", "crack", "pirated", "free money guaranteed", "ফ্রি টাকা"]
@@ -803,7 +961,12 @@ def handle_facebook_webhook_event(payload):
                         try:
                             download_telegram_file(doc["file_id"], local_pdf)
                             with open(local_pdf, "rb") as pf:
-                                HTTP.post("https://graph.facebook.com/v21.0/me/messages", data={"recipient": json.dumps({"id": sid}), "message": json.dumps({"attachment": {"type": "file", "payload": {"is_reusable": True}}}), "access_token": tok}, files={"filedata": (doc["file_name"], pf, "application/pdf")}, timeout=(20, 90))
+                                HTTP.post(
+                                    "https://graph.facebook.com/v21.0/me/messages",
+                                    data={"recipient": json.dumps({"id": sid}), "message": json.dumps({"attachment": {"type": "file", "payload": {"is_reusable": True}}}), "access_token": tok},
+                                    files={"filedata": (doc["file_name"], pf, "application/pdf")},
+                                    timeout=(20, 90),
+                                )
                             HTTP.post(f"https://graph.facebook.com/v21.0/{cid}/comments", data={"message": "✅ আপনার ইনবক্সে PDF ই-বুকটি পাঠানো হয়েছে!", "access_token": tok}, timeout=(10, 20))
                         finally:
                             free_memory_and_files(local_pdf)
@@ -825,27 +988,33 @@ def publish_to_facebook(photo_path=None, video_path=None, photo_caption="", reel
     if target_page_id:
         pages = [p for p in pages if str(p["page_id"]) == str(target_page_id)]
         if not pages:
-            return False, f"পেজ ID `{target_page_id}` পাওয়া যায়নি।"
+            return False, f"পেজ ID {target_page_id} পাওয়া যায়নি।"
     reports, ok_any = [], False
     for p in pages:
         res_p = []
         if photo_path and os.path.exists(photo_path):
-            with open(photo_path, "rb") as f:
-                r = HTTP.post(f"https://graph.facebook.com/v21.0/{p['page_id']}/photos", data={"caption": photo_caption, "access_token": p["access_token"]}, files={"source": f}, timeout=(15, 60)).json()
-            if "id" in r or "post_id" in r:
-                res_p.append("Photo OK")
-                ok_any = True
-            else:
-                res_p.append(f"Photo Error: {r.get('error', {}).get('message', '')}")
+            try:
+                with open(photo_path, "rb") as f:
+                    r = HTTP.post(f"https://graph.facebook.com/v21.0/{p['page_id']}/photos", data={"caption": photo_caption, "access_token": p["access_token"]}, files={"source": f}, timeout=(15, 60)).json()
+                if "id" in r or "post_id" in r:
+                    res_p.append("Photo OK")
+                    ok_any = True
+                else:
+                    res_p.append(f"Photo Error: {r.get('error', {}).get('message', '')}")
+            except Exception as e:
+                res_p.append(f"Photo Error: {e}")
         if video_path and os.path.exists(video_path):
-            with open(video_path, "rb") as f:
-                r = HTTP.post(f"https://graph-video.facebook.com/v21.0/{p['page_id']}/videos", data={"description": reel_caption, "access_token": p["access_token"]}, files={"source": f}, timeout=(20, 120)).json()
-            if "id" in r:
-                res_p.append("Video OK")
-                ok_any = True
-            else:
-                res_p.append(f"Video Error: {r.get('error', {}).get('message', '')}")
-        reports.append(f"[{p['name']}] " + " | ".join(res_p))
+            try:
+                with open(video_path, "rb") as f:
+                    r = HTTP.post(f"https://graph-video.facebook.com/v21.0/{p['page_id']}/videos", data={"description": reel_caption, "access_token": p["access_token"]}, files={"source": f}, timeout=(20, 180)).json()
+                if "id" in r:
+                    res_p.append("Video OK")
+                    ok_any = True
+                else:
+                    res_p.append(f"Video Error: {r.get('error', {}).get('message', '')}")
+            except Exception as e:
+                res_p.append(f"Video Error: {e}")
+        reports.append(f"[{p['name']}] " + (" | ".join(res_p) if res_p else "Nothing to post"))
     return ok_any, "\n".join(reports)
 
 
@@ -856,17 +1025,26 @@ def publish_to_youtube(video_path, title, description, thumb_path=None, target_c
     if target_channel_name:
         channels = [c for c in channels if c["name"].lower() == target_channel_name.lower()]
         if not channels:
-            return False, f"চ্যানেল `{target_channel_name}` পাওয়া যায়নি।"
+            return False, f"চ্যানেল {target_channel_name} পাওয়া যায়নি।"
     reports, ok_any = [], False
     for c in channels:
         try:
-            t_res = HTTP.post("https://oauth2.googleapis.com/token", data={"client_id": c["client_id"], "client_secret": c["client_secret"], "refresh_token": c["refresh_token"], "grant_type": "refresh_token"}, timeout=(10, 20)).json()
-            if "access_token" not in t_res:
+            t_res = HTTP.post(
+                "https://oauth2.googleapis.com/token",
+                data={"client_id": c["client_id"], "client_secret": c["client_secret"], "refresh_token": c["refresh_token"], "grant_type": "refresh_token"},
+                timeout=(10, 20),
+            ).json()
+            token = t_res.get("access_token")
+            if not token:
                 reports.append(f"[{c['name']}] টোকেন ত্রুটি")
                 continue
-            token = t_res["access_token"]
             meta = {"snippet": {"title": title[:95], "description": description[:4500], "categoryId": "22"}, "status": {"privacyStatus": "public", "selfDeclaredMadeForKids": False}}
-            init = HTTP.post("https://www.googleapis.com/upload/youtube/v3/videos?uploadType=resumable&part=snippet,status", headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json; charset=UTF-8", "X-Upload-Content-Type": "video/mp4", "X-Upload-Content-Length": str(os.path.getsize(video_path))}, json=meta, timeout=(15, 30))
+            init = HTTP.post(
+                "https://www.googleapis.com/upload/youtube/v3/videos?uploadType=resumable&part=snippet,status",
+                headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json; charset=UTF-8", "X-Upload-Content-Type": "video/mp4", "X-Upload-Content-Length": str(os.path.getsize(video_path))},
+                json=meta,
+                timeout=(15, 30),
+            )
             init.raise_for_status()
             with open(video_path, "rb") as vf:
                 vid = HTTP.put(init.headers["Location"], headers={"Content-Type": "video/mp4"}, data=vf, timeout=(20, 180)).json().get("id")
@@ -881,7 +1059,7 @@ def publish_to_youtube(video_path, title, description, thumb_path=None, target_c
 
 
 def publish_approved_draft(chat_id, draft_id, target="all"):
-    draft = PENDING_DRAFTS.get(draft_id)
+    draft = get_draft(draft_id)
     if not draft:
         send_telegram_message(chat_id, "ড্রাফটটির মেয়াদ শেষ হয়েছে।")
         return
@@ -899,12 +1077,12 @@ def publish_approved_draft(chat_id, draft_id, target="all"):
         lines = []
         if target in ("all", "facebook", "fb_photo", "fb_reel"):
             ok, msg = publish_to_facebook(lp if target != "fb_reel" else None, lv if target != "fb_photo" else None, pkg.get("fb_photo_caption", ""), pkg.get("fb_reel_caption", ""), target_page_id=draft.get("target_fb_id"))
-            lines.append(f"{'✅' if ok else '❌'} **Facebook:**\n{msg}")
+            lines.append(f"{'✅' if ok else '❌'} Facebook:\n{msg}")
         if target in ("all", "youtube"):
             ok, msg = publish_to_youtube(lv, pkg.get("yt_title", "New Video"), pkg.get("yt_description", ""), lt, target_channel_name=draft.get("target_yt_name"))
-            lines.append(f"{'✅' if ok else '❌'} **YouTube:**\n{msg}")
+            lines.append(f"{'✅' if ok else '❌'} YouTube:\n{msg}")
         if target == "all":
-            PENDING_DRAFTS.pop(draft_id, None)
+            pop_draft(draft_id)
         send_telegram_message(chat_id, "পাবলিশিং রিপোর্ট:\n\n" + "\n\n".join(lines))
     finally:
         free_memory_and_files(lp, lv, lt)
@@ -919,6 +1097,8 @@ def sync_memory_to_channel(note_text=None):
             HTTP.post(f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage", json={"chat_id": STORAGE_CHANNEL_ID, "text": f"📌 {note_text}"}, timeout=(10, 20))
         with MEMORY_LOCK:
             state_json = json.dumps(BOT_MEMORY, ensure_ascii=False)
+        if len(state_json) > 3900:
+            return
         res = HTTP.post(f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage", json={"chat_id": STORAGE_CHANNEL_ID, "text": f"#BOT_MEMORY_STATE\n{state_json}"}, timeout=(10, 20)).json()
         if res.get("ok"):
             HTTP.post(f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/pinChatMessage", json={"chat_id": STORAGE_CHANNEL_ID, "message_id": res["result"]["message_id"], "disable_notification": True}, timeout=(10, 20))
@@ -933,7 +1113,7 @@ def load_memory_from_channel():
         return
     try:
         res = HTTP.get(f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/getChat?chat_id={STORAGE_CHANNEL_ID}", timeout=(10, 20)).json()
-        pt = (res.get("result") or {}).get("pinned_message", {}).get("text", "")
+        pt = ((res.get("result") or {}).get("pinned_message") or {}).get("text", "")
         if "#BOT_MEMORY_STATE" in pt:
             loaded = json.loads(pt.split("#BOT_MEMORY_STATE\n", 1)[1])
             if isinstance(loaded, dict):
@@ -942,7 +1122,7 @@ def load_memory_from_channel():
                     BOT_MEMORY.update(loaded)
                     reg_default.update(BOT_MEMORY.get("model_registry", {}))
                     BOT_MEMORY["model_registry"] = reg_default
-                    for k in ("error_lessons", "instructions", "past_topics", "saved_docs", "deployed_sites", "video_series", "performance_notes", "fb_pages", "yt_channels"):
+                    for k in ("error_lessons", "instructions", "past_topics", "upcoming_books", "saved_docs", "deployed_sites", "video_series", "performance_notes", "fb_pages", "yt_channels"):
                         BOT_MEMORY.setdefault(k, [])
     except Exception:
         pass
@@ -974,36 +1154,49 @@ def send_telegram_message(chat_id, text, reply_markup=None):
 def send_telegram_photo(chat_id, path, caption="", reply_markup=None):
     if not (TELEGRAM_TOKEN and path and os.path.exists(path)):
         return None
-    with open(path, "rb") as f:
-        data = {"chat_id": chat_id, "caption": (caption or "")[:1000]}
-        if reply_markup:
-            data["reply_markup"] = json.dumps(reply_markup)
-        return HTTP.post(f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendPhoto", data=data, files={"photo": f}, timeout=(15, 60)).json()
+    try:
+        with open(path, "rb") as f:
+            data = {"chat_id": chat_id, "caption": (caption or "")[:1000]}
+            if reply_markup:
+                data["reply_markup"] = json.dumps(reply_markup)
+            return HTTP.post(f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendPhoto", data=data, files={"photo": f}, timeout=(15, 60)).json()
+    except Exception:
+        return None
 
 
 def send_telegram_video(chat_id, path, caption="", reply_markup=None):
     if not (TELEGRAM_TOKEN and path and os.path.exists(path)):
         return None
-    with open(path, "rb") as f:
-        data = {"chat_id": chat_id, "caption": (caption or "")[:1000]}
-        if reply_markup:
-            data["reply_markup"] = json.dumps(reply_markup)
-        return HTTP.post(f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendVideo", data=data, files={"video": f}, timeout=(20, 180)).json()
+    try:
+        with open(path, "rb") as f:
+            data = {"chat_id": chat_id, "caption": (caption or "")[:1000]}
+            if reply_markup:
+                data["reply_markup"] = json.dumps(reply_markup)
+            return HTTP.post(f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendVideo", data=data, files={"video": f}, timeout=(20, 180)).json()
+    except Exception:
+        return None
 
 
 def send_telegram_document(chat_id, path, caption="", reply_markup=None):
     if not (TELEGRAM_TOKEN and path and os.path.exists(path)):
         return None
-    with open(path, "rb") as f:
-        data = {"chat_id": chat_id, "caption": (caption or "")[:1000]}
-        if reply_markup:
-            data["reply_markup"] = json.dumps(reply_markup)
-        return HTTP.post(f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendDocument", data=data, files={"document": f}, timeout=(20, 90)).json()
+    try:
+        with open(path, "rb") as f:
+            data = {"chat_id": chat_id, "caption": (caption or "")[:1000]}
+            if reply_markup:
+                data["reply_markup"] = json.dumps(reply_markup)
+            return HTTP.post(f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendDocument", data=data, files={"document": f}, timeout=(20, 90)).json()
+    except Exception:
+        return None
 
 
 def download_telegram_file(file_id, save_path):
     info = HTTP.get(f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/getFile?file_id={file_id}", timeout=(10, 20)).json()
-    res = HTTP.get(f"https://api.telegram.org/file/bot{TELEGRAM_TOKEN}/{info['result']['file_path']}", timeout=(15, 60))
+    fp = (info.get("result") or {}).get("file_path")
+    if not fp:
+        raise RuntimeError("Telegram getFile missing file_path")
+    res = HTTP.get(f"https://api.telegram.org/file/bot{TELEGRAM_TOKEN}/{fp}", timeout=(15, 60))
+    res.raise_for_status()
     with open(save_path, "wb") as f:
         f.write(res.content)
     return res.content
@@ -1013,16 +1206,25 @@ def _aspect_to_size(aspect_ratio="1:1"):
     return (1280, 720) if aspect_ratio == "16:9" else ((720, 1280) if aspect_ratio == "9:16" else (1080, 1080))
 
 
-def generate_free_ai_image(prompt_en, output_path="ai_img.png", width=1280, height=720):
+def generate_free_ai_image(prompt_en, output_path="ai_img.png", width=1080, height=1080):
+    global LAST_POLLINATIONS_CALL
     if BOT_MEMORY.get("model_registry", {}).get("image_provider") == "local":
         return False
     try:
-        clean_p = urllib.parse.quote(f"{prompt_en}, cinematic, sharp focus, high quality, no text, no watermark")
-        url = f"https://image.pollinations.ai/prompt/{clean_p}?width={width}&height={height}&nologo=true&seed={int(time.time()) % 9999}"
-        res = HTTP.get(url, timeout=(15, 60))
+        with POLLINATIONS_LOCK:
+            elapsed = time.time() - LAST_POLLINATIONS_CALL
+            if LAST_POLLINATIONS_CALL > 0 and elapsed < 46:
+                time.sleep(46 - elapsed)
+            clean_p = urllib.parse.quote(f"{prompt_en}, cinematic, sharp focus, high quality, no text, no watermark")
+            req_w = 768 if width == height else (1024 if width > height else 576)
+            req_h = 768 if width == height else (576 if width > height else 1024)
+            url = f"https://image.pollinations.ai/prompt/{clean_p}?width={req_w}&height={req_h}&nologo=true&seed={random.randint(100, 99999)}"
+            res = HTTP.get(url, timeout=(15, 60))
+            LAST_POLLINATIONS_CALL = time.time()
         if res.status_code == 200 and len(res.content) > 10000:
             with open(output_path, "wb") as f:
                 f.write(res.content)
+            Image.open(output_path).convert("RGB").resize((width, height), Image.Resampling.LANCZOS).save(output_path, "PNG", optimize=True)
             return True
     except Exception:
         pass
@@ -1075,7 +1277,7 @@ def overlay_logo_on_video_ffmpeg(video_in, video_out):
         cmd = [
             "ffmpeg", "-y", "-i", video_in, "-i", tmp_clean,
             "-filter_complex", "[1:v]scale=130:-1[logo];[0:v][logo]overlay=W-w-25:25",
-            "-c:v", "libx264", "-preset", "ultrafast", "-x264opts", "rc-lookahead=5:bframes=1:ref=1", "-threads", "2", "-c:a", "copy", video_out
+            "-c:v", "libx264", "-preset", "ultrafast", "-x264opts", "rc-lookahead=5:bframes=1:ref=1", "-threads", "2", "-c:a", "copy", video_out,
         ]
         subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         return True
@@ -1146,14 +1348,15 @@ def create_styled_card_image(title, subtitle="", badge="আপডেট", output
 def generate_tts_audio(text, output_path="voice.mp3", voice="en-US-ChristopherNeural"):
     if not HAS_EDGE_TTS:
         raise Exception("`edge-tts` ইনস্টল করা নেই।")
+
     async def _run():
         await edge_tts.Communicate(text, voice).save(output_path)
+
     asyncio.run(_run())
     return output_path
 
 
 def render_low_ram_scene_clip(image_path, audio_path, output_path, duration=15):
-    """৫১২ MB RAM-এর ভেতরেই ক্র্যাশ ছাড়া একটি সিন ক্লিপ তৈরি করে (FFmpeg Low-Memory Flags সহ)"""
     cmd = [
         "ffmpeg", "-y", "-loop", "1", "-i", image_path, "-i", audio_path,
         "-vf", "scale=1280:720",
@@ -1162,13 +1365,12 @@ def render_low_ram_scene_clip(image_path, audio_path, output_path, duration=15):
         "-threads", "2", "-filter_threads", "1",
         "-c:a", "aac", "-b:a", "128k",
         "-t", str(duration), "-pix_fmt", "yuv420p",
-        "-movflags", "+faststart", output_path
+        "-movflags", "+faststart", output_path,
     ]
     subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
 def concat_videos_ffmpeg(clip_paths, output_path):
-    """Stream Copy (-c copy) দিয়ে একদম কম RAM খরচ করে দ্রুত ভিডিও জোড়া লাগায়"""
     list_file = f"concat_{int(time.time())}.txt"
     try:
         with open(list_file, "w", encoding="utf-8") as f:
@@ -1262,8 +1464,11 @@ def create_cinematic_talking_reel_ffmpeg(image_path, bangla_script_text, output_
         fps = 24
         total_frames = int(duration * fps)
         zoom_filter = f"scale=1200:1200,zoompan=z='min(zoom+0.0012,1.15)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={total_frames}:s=1080x1080:fps={fps}"
-        cmd = (["ffmpeg", "-y", "-loop", "1", "-i", image_path, "-i", aud_path, "-vf", zoom_filter, "-t", str(duration), "-c:v", "libx264", "-preset", "ultrafast", "-x264opts", "rc-lookahead=5:bframes=1:ref=1", "-threads", "2", "-c:a", "aac", "-shortest", "-pix_fmt", "yuv420p", output_path]
-               if has_audio else ["ffmpeg", "-y", "-loop", "1", "-i", image_path, "-vf", zoom_filter, "-t", str(duration), "-c:v", "libx264", "-preset", "ultrafast", "-x264opts", "rc-lookahead=5:bframes=1:ref=1", "-threads", "2", "-pix_fmt", "yuv420p", output_path])
+        cmd = (
+            ["ffmpeg", "-y", "-loop", "1", "-i", image_path, "-i", aud_path, "-vf", zoom_filter, "-t", str(duration), "-c:v", "libx264", "-preset", "ultrafast", "-x264opts", "rc-lookahead=5:bframes=1:ref=1", "-threads", "2", "-c:a", "aac", "-shortest", "-pix_fmt", "yuv420p", output_path]
+            if has_audio else
+            ["ffmpeg", "-y", "-loop", "1", "-i", image_path, "-vf", zoom_filter, "-t", str(duration), "-c:v", "libx264", "-preset", "ultrafast", "-x264opts", "rc-lookahead=5:bframes=1:ref=1", "-threads", "2", "-pix_fmt", "yuv420p", output_path]
+        )
         subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         return True
     except Exception:
@@ -1305,8 +1510,11 @@ def build_multi_scene_dialogue_reel(scenes, base_ts, final_video_out):
                 total_frames = int(duration * fps)
                 zoom_expr = "min(zoom+0.0015,1.14)" if idx % 2 == 0 else "if(eq(on,1),1.14,max(zoom-0.0015,1.0))"
                 vf = f"scale=1200:1200,zoompan=z='{zoom_expr}':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={total_frames}:s=1080x1080:fps={fps}"
-                cmd = (["ffmpeg", "-y", "-loop", "1", "-i", sub_img, "-i", aud_p, "-vf", vf, "-t", str(duration), "-c:v", "libx264", "-preset", "ultrafast", "-x264opts", "rc-lookahead=5:bframes=1:ref=1", "-threads", "2", "-c:a", "aac", "-shortest", "-pix_fmt", "yuv420p", clip_p]
-                       if has_audio else ["ffmpeg", "-y", "-loop", "1", "-i", sub_img, "-vf", vf, "-t", str(duration), "-c:v", "libx264", "-preset", "ultrafast", "-x264opts", "rc-lookahead=5:bframes=1:ref=1", "-threads", "2", "-pix_fmt", "yuv420p", clip_p])
+                cmd = (
+                    ["ffmpeg", "-y", "-loop", "1", "-i", sub_img, "-i", aud_p, "-vf", vf, "-t", str(duration), "-c:v", "libx264", "-preset", "ultrafast", "-x264opts", "rc-lookahead=5:bframes=1:ref=1", "-threads", "2", "-c:a", "aac", "-shortest", "-pix_fmt", "yuv420p", clip_p]
+                    if has_audio else
+                    ["ffmpeg", "-y", "-loop", "1", "-i", sub_img, "-vf", vf, "-t", str(duration), "-c:v", "libx264", "-preset", "ultrafast", "-x264opts", "rc-lookahead=5:bframes=1:ref=1", "-threads", "2", "-pix_fmt", "yuv420p", clip_p]
+                )
                 subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             clip_paths.append(clip_p)
         return bool(clip_paths and concat_videos_ffmpeg(clip_paths, final_video_out))
@@ -1314,6 +1522,8 @@ def build_multi_scene_dialogue_reel(scenes, base_ts, final_video_out):
         return False
     finally:
         free_memory_and_files(*temp_files)
+
+
 def generate_daily_content_package(chat_id, topic_hint="", target_fb_name=""):
     if not HEAVY_TASK_LOCK.acquire(blocking=False):
         send_telegram_message(chat_id, "⏳ আরেকটি ভারী কাজ চলছে। শেষ হলে চেষ্টা করুন।")
@@ -1327,29 +1537,26 @@ def generate_daily_content_package(chat_id, topic_hint="", target_fb_name=""):
         send_telegram_message(chat_id, f"🎬 আজকের নতুন ছবি ও মাল্টি-ক্যারেক্টার ডায়লগ ভিডিও{label} তৈরি হচ্ছে...")
         with MEMORY_LOCK:
             past_topics_str = ", ".join(BOT_MEMORY.get("past_topics", [])[-15:]) or "নেই"
+        env = random.choice(SCENE_ENVIRONMENTS)
+        pair = random.choice(CHARACTER_PAIRS)
         prompt = (
             "You are the daily content director for the 'Solo Books' Facebook page.\n"
+            f"Today's Environment: {env}\n"
+            f"Today's Characters: {pair['a_name']} ({pair['a_look']}) and {pair['b_name']} ({pair['b_look']})\n"
             f"Rules: {get_compact_rules_and_lessons()}\nPast topics (NEVER repeat): {past_topics_str}\n"
-            f"User hint: {topic_hint or 'fresh daily self-improvement promotional topic'}\n"
-            "Output strict JSON ONLY with a 2-to-3 scene natural Bangla dialogue between a young Bangladeshi woman and man:\n"
-            "{"
-            '"topic": "Unique Bangla topic title",'
-            '"badge": "কার্ডের ছোট ট্যাগ",'
-            '"card_title": "Bangla title (max 8 words)",'
-            '"card_subtitle": "Bangla subtitle (max 15 words)",'
-            '"image_prompt_en": "Detailed English 1:1 promotional illustration prompt, no text",'
-            '"video_prompt_en": "10-second 1:1 video prompt in English",'
-            '"dialogue_scenes": ['
-            '  {"speaker_name": "সুমনা", "gender": "female", "dialogue_bn": "ছোট বাংলা প্রশ্ন", "image_prompt_en": "Close-up portrait illustration of a young Bangladeshi woman in a cozy library, no text"},'
-            '  {"speaker_name": "রাফি", "gender": "male", "dialogue_bn": "গভীর বাংলা উত্তর", "image_prompt_en": "Close-up portrait illustration of a young Bangladeshi man with glasses in a bookstore, no text"}'
-            '],'
-            '"fb_reel_caption": "Bangla Reel caption 100-200 chars, EXACT 5 hashtags",'
-            '"fb_photo_caption": "Bangla Image caption under 400 chars, 2-4 hashtags",'
-            '"yt_title": "Catchy Bangla YouTube title",'
-            '"yt_description": "Bangla YouTube description"'
-            "}"
+            f"User hint: {topic_hint or 'daily life problem solved by reading/following Solo Books'}\n"
+            "Output strict JSON ONLY with a 2-to-3 scene natural Bangla dialogue where one person shares a real-life problem "
+            "and the other explains how Solo Books helped, ending with a friendly follow CTA:\n"
+            '{"topic":"","badge":"Solo Books শিক্ষা","card_title":"","card_subtitle":"","image_prompt_en":"","video_prompt_en":"",'
+            '"dialogue_scenes":[{"speaker_name":"","gender":"female","dialogue_bn":"","image_prompt_en":""},{"speaker_name":"","gender":"male","dialogue_bn":"","image_prompt_en":""}],'
+            '"fb_reel_caption":"","fb_photo_caption":"","yt_title":"","yt_description":""}'
         )
-        pkg = safe_parse_json(call_gemini([{"parts": [{"text": prompt}]}], system_instruction=STRICT_SYSTEM_PROMPT, fast_mode=False, max_output_tokens=2000), default={})
+        try:
+            raw_pkg = call_gemini([{"parts": [{"text": prompt}]}], system_instruction=STRICT_SYSTEM_PROMPT, fast_mode=False, task_tag="daily_package", max_output_tokens=2000)
+            pkg = safe_parse_json(raw_pkg, default=None) or build_local_fallback_package(topic_hint)
+        except Exception:
+            pkg = build_local_fallback_package(topic_hint)
+
         topic = pkg.get("topic") or "আজকের আত্মউন্নয়ন টিপস"
         warnings = verify_content_uniqueness_and_policy(topic, pkg.get("fb_photo_caption", ""))
         record_past_topic(topic)
@@ -1369,23 +1576,23 @@ def generate_daily_content_package(chat_id, topic_hint="", target_fb_name=""):
         overlay_logo_on_video_ffmpeg(raw_vid, fv)
         free_memory_and_files(raw_vid)
 
-        pr = send_telegram_photo(chat_id, fp, caption=f"🖼️ **ক্যাপশন{label}:**\n{pkg.get('fb_photo_caption', '')}")
-        vr = send_telegram_video(chat_id, fv, caption=f"🎬 **রিলস ক্যাপশন{label}:**\n{pkg.get('fb_reel_caption', '')}")
+        pr = send_telegram_photo(chat_id, fp, caption=f"🖼️ ক্যাপশন{label}:\n{pkg.get('fb_photo_caption', '')}")
+        vr = send_telegram_video(chat_id, fv, caption=f"🎬 রিলস ক্যাপশন{label}:\n{pkg.get('fb_reel_caption', '')}")
 
         tr = None
         if has_yt:
             create_styled_card_image(pkg.get("yt_title", topic), pkg.get("card_subtitle", ""), "Solo Books", yt, "16:9", (ts + 1) % 3)
-            tr = send_telegram_photo(chat_id, yt, caption=f"▶️ **YouTube:** {pkg.get('yt_title', '')}")
+            tr = send_telegram_photo(chat_id, yt, caption=f"▶️ YouTube: {pkg.get('yt_title', '')}")
 
         did = f"draft_{ts}"
-        PENDING_DRAFTS[did] = {
+        set_draft(did, {
             "package": pkg,
             "target_fb_id": target_fb["page_id"] if target_fb else None,
             "target_yt_name": None,
             "fb_photo_file_id": ((pr or {}).get("result", {}).get("photo") or [{}])[-1].get("file_id"),
             "fb_video_file_id": (vr or {}).get("result", {}).get("video", {}).get("file_id"),
-            "yt_thumb_file_id": ((tr or {}).get("result", {}).get("photo") or [{}])[-1].get("file_id") if tr else None
-        }
+            "yt_thumb_file_id": ((tr or {}).get("result", {}).get("photo") or [{}])[-1].get("file_id") if tr else None,
+        })
         fb_label = target_fb["name"] if target_fb else f"সব FB ({len(get_all_fb_pages())})"
         buttons = [[{"text": f"📘 {fb_label}-এ পাবলিশ", "callback_data": f"pub_fb:{did}"}]]
         if has_yt:
@@ -1393,12 +1600,144 @@ def generate_daily_content_package(chat_id, topic_hint="", target_fb_name=""):
             buttons.insert(0, [{"text": "✅ সব জায়গায় পাবলিশ", "callback_data": f"pub_all:{did}"}])
         buttons.append([{"text": "🗑 বাতিল", "callback_data": f"pub_cancel:{did}"}])
         w_txt = ("\n\n⚠️ " + "\n⚠️ ".join(warnings)) if warnings else ""
-        send_telegram_message(chat_id, f"ড্রাফট প্রস্তুত (`{did}`){w_txt}\nপছন্দ হলে নিচের বাটনে চাপ দিয়ে পাবলিশ করুন:", reply_markup={"inline_keyboard": buttons})
+        send_telegram_message(chat_id, f"ড্রাফট প্রস্তুত ({did}){w_txt}\nপছন্দ হলে নিচের বাটনে চাপ দিয়ে পাবলিশ করুন:", reply_markup={"inline_keyboard": buttons})
     except Exception as e:
         send_telegram_message(chat_id, f"❌ কনটেন্ট তৈরিতে সমস্যা: {e}")
     finally:
         HEAVY_TASK_LOCK.release()
         free_memory_and_files(fp, fv, yt)
+
+
+def generate_upcoming_series_banner(chat_id, theme_hint=""):
+    if not HEAVY_TASK_LOCK.acquire(blocking=False):
+        send_telegram_message(chat_id, "⏳ আরেকটি কাজ চলছে।")
+        return
+    ts = int(time.time())
+    out_p = f"upcoming_series_{ts}.png"
+    try:
+        with MEMORY_LOCK:
+            past_docs = [d.get("title", "") for d in BOT_MEMORY.get("saved_docs", [])]
+            past_upcoming = BOT_MEMORY.get("upcoming_books", [])
+        avoid_list = ", ".join(set(past_docs + past_upcoming)) or "নেই"
+        prompt = (
+            "Editorial director for 'Solo Books' Bangla ebook page.\n"
+            f"Avoid repeating: {avoid_list}\nTheme: {theme_hint or 'high-demand Bangla self-improvement'}\n"
+            'JSON only: {"series_subtitle":"","books":["বই ১","বই ২","বই ৩"],"bg_prompt_en":"3 standing books on sunlit desk, no text"}'
+        )
+        try:
+            data = safe_parse_json(call_gemini([{"parts": [{"text": prompt}]}], fast_mode=False, max_output_tokens=800), default={})
+        except Exception:
+            data = {}
+        books = (data.get("books") or ["সময় ব্যবস্থাপনার সহজ কৌশল", "মানসিক চাপ কমানোর উপায়", "দ্রুত শেখার বৈজ্ঞানিক পদ্ধতি"])[:3]
+        subtitle = data.get("series_subtitle") or "নিজের দক্ষতা ও মানসিক সক্ষমতা বৃদ্ধি"
+
+        if not generate_free_ai_image(data.get("bg_prompt_en") or "warm sunlit desk with three books, no text", out_p, 1080, 1080):
+            img = Image.new("RGB", (1080, 1080), (24, 34, 48))
+        else:
+            img = Image.open(out_p).convert("RGB").resize((1080, 1080), Image.Resampling.LANCZOS)
+
+        draw = ImageDraw.Draw(img)
+        f_title, f_sub, f_book, f_badge = load_safe_font(FONT_PATH, 58), load_safe_font(FONT_REGULAR_PATH, 32), load_safe_font(FONT_PATH, 30), load_safe_font(FONT_PATH, 26)
+        draw.rectangle([0, 0, 1080, 290], fill=(15, 23, 42))
+        draw.text((120, 95), "আসছে নতুন বই সিরিজ!", font=f_title, fill=(245, 208, 97))
+        draw.text((120, 185), subtitle[:42], font=f_sub, fill=(255, 255, 255))
+        draw.rounded_rectangle([850, 25, 1050, 115], radius=16, fill=(245, 208, 97))
+        draw.text((872, 48), "শীঘ্রই আসছে!", font=f_badge, fill=(15, 23, 42))
+        card_colors = [(22, 78, 99), (15, 23, 42), (20, 83, 45)]
+        for i, b_title in enumerate(books):
+            x1, y1 = 75 + i * 320, 360 if i != 1 else 320
+            draw.rounded_rectangle([x1, y1, x1 + 290, 770], radius=18, fill=card_colors[i % 3], outline=(245, 208, 97), width=3)
+            yc = y1 + 85
+            for line in textwrap.wrap(b_title, width=14)[:4]:
+                draw.text((x1 + 26, yc), line, font=f_book, fill=(255, 255, 255))
+                yc += 48
+        draw.rounded_rectangle([90, 880, 990, 1015], radius=26, fill=(245, 208, 97))
+        draw.text((165, 920), "পরবর্তী সিরিজের জন্য পেজটি Follow করে রাখুন!", font=f_sub, fill=(15, 23, 42))
+        img.save(out_p, "PNG", optimize=True)
+        overlay_brand_symbol(out_p)
+
+        with MEMORY_LOCK:
+            BOT_MEMORY.setdefault("upcoming_books", []).extend(books)
+            BOT_MEMORY["upcoming_books"] = BOT_MEMORY["upcoming_books"][-30:]
+        sync_memory_to_channel(note_text="📚 নতুন ৩টি আপকামিং বই সেভ হয়েছে")
+        send_telegram_photo(chat_id, out_p, caption="📚 আসছে নতুন বই সিরিজ — " + subtitle + "\n\n" + "\n".join(f"✅ {b}" for b in books) + "\n\n#SoloBooks #NewBookSeries #BanglaEbook")
+    except Exception as e:
+        send_telegram_message(chat_id, f"❌ আপকামিং সিরিজ ব্যানার ত্রুটি: {e}")
+    finally:
+        HEAVY_TASK_LOCK.release()
+        free_memory_and_files(out_p)
+
+
+def generate_ebook_pdf(chat_id, book_topic):
+    if not HEAVY_TASK_LOCK.acquire(blocking=False):
+        send_telegram_message(chat_id, "⏳ আরেকটি কাজ চলছে।")
+        return
+    ts = int(time.time())
+    pdf_path = f"ebook_{ts}.pdf"
+    try:
+        from reportlab.lib.pagesizes import A4
+        from reportlab.pdfgen import canvas
+        from reportlab.pdfbase import pdfmetrics
+        from reportlab.pdfbase.ttfonts import TTFont
+
+        ensure_bangla_fonts()
+        pdfmetrics.registerFont(TTFont("NotoBn", FONT_REGULAR_PATH))
+        pdfmetrics.registerFont(TTFont("NotoBnBold", FONT_PATH))
+        prompt = (
+            f"Short practical Bangla ebook on '{book_topic}' for Solo Books.\n"
+            'JSON only: {"title":"","subtitle":"","chapters":[{"title":"","body":"","pro_tip":"","exercise":""}]}'
+        )
+        try:
+            data = safe_parse_json(call_gemini([{"parts": [{"text": prompt}]}], fast_mode=False, max_output_tokens=2500), default={})
+        except Exception:
+            data = {}
+        title = data.get("title") or book_topic
+        chapters = data.get("chapters") or [{"title": title, "body": "ছোট ধাপে নিয়মিত অনুশীলন করলে যেকোনো দক্ষতা গড়ে ওঠে।", "pro_tip": "আজই শুরু করুন।", "exercise": "১টি কাজ লিখে ফেলুন।"}]
+
+        c = canvas.Canvas(pdf_path, pagesize=A4)
+        w, h = A4
+        c.setFillColorRGB(0.06, 0.09, 0.16)
+        c.rect(0, 0, w, h, fill=1, stroke=0)
+        c.setFillColorRGB(0.96, 0.82, 0.38)
+        c.setFont("NotoBnBold", 20)
+        c.drawCentredString(w / 2, h - 140, "SOLO BOOKS")
+        c.setFillColorRGB(1, 1, 1)
+        c.setFont("NotoBnBold", 26)
+        y = h / 2 + 40
+        for line in textwrap.wrap(title, width=22):
+            c.drawCentredString(w / 2, y, line)
+            y -= 40
+        c.setFont("NotoBn", 15)
+        c.drawCentredString(w / 2, y - 20, data.get("subtitle", "সহজ ভাষায় কার্যকরী গাইড"))
+        c.showPage()
+
+        for idx, ch in enumerate(chapters[:8], start=1):
+            c.setFillColorRGB(0.08, 0.12, 0.2)
+            c.setFont("NotoBnBold", 18)
+            c.drawString(50, h - 80, f"অধ্যায় {idx}: {ch.get('title', '')[:45]}")
+            c.setFont("NotoBn", 13)
+            y = h - 130
+            for line in textwrap.wrap(ch.get("body", ""), width=58):
+                c.drawString(50, y, line)
+                y -= 24
+            y -= 16
+            c.setFont("NotoBnBold", 12)
+            c.drawString(50, y, f"প্রো টিপস: {ch.get('pro_tip', '')[:65]}")
+            c.drawString(50, y - 28, f"আজকের অনুশীলন: {ch.get('exercise', '')[:65]}")
+            c.setFont("NotoBn", 10)
+            c.drawCentredString(w / 2, 35, f"Solo Books • পৃষ্ঠা {idx + 1}")
+            c.showPage()
+
+        c.save()
+        res = send_telegram_document(chat_id, pdf_path, caption=f"📚 আপনার নতুন ই-বুক প্রস্তুত: {title}")
+        fid = ((res or {}).get("result", {}).get("document") or {}).get("file_id")
+        if fid:
+            register_ebook_in_memory(fid, f"{title[:40]}.pdf", title)
+    except Exception as e:
+        send_telegram_message(chat_id, f"❌ PDF তৈরিতে সমস্যা: {e}")
+    finally:
+        HEAVY_TASK_LOCK.release()
+        free_memory_and_files(pdf_path)
 
 
 def generate_pro_youtube_video(chat_id, topic_request, is_next_part=False, target_yt_name="", use_github_actions=False):
@@ -1430,11 +1769,10 @@ def generate_pro_youtube_video(chat_id, topic_request, is_next_part=False, targe
         if not scenes:
             raise Exception("স্ক্রিপ্ট তৈরি হয়নি।")
 
-        # ১০-২০ মিনিটের বড় ভিডিও বা ব্যবহারকারী চাইলে GitHub Actions-এ পাঠাবে
         if use_github_actions and GITHUB_TOKEN and GITHUB_PRIVATE_REPO:
             ok, msg = trigger_github_youtube_render(data.get("title", topic_request), scenes)
             if ok:
-                send_telegram_message(chat_id, f"🚀 **GitHub Actions** সার্ভারে বড় YouTube ভিডিও রেন্ডারিং শুরু হয়েছে!\nশিরোনাম: {data.get('title', topic_request)}\nকাজ শেষ হলে সরাসরি চ্যানেলে আপলোড হয়ে লিংক চলে আসবে।")
+                send_telegram_message(chat_id, f"🚀 GitHub Actions সার্ভারে বড় YouTube ভিডিও রেন্ডারিং শুরু হয়েছে!\nশিরোনাম: {data.get('title', topic_request)}")
                 return
 
         send_telegram_message(chat_id, f"🎬 Low-Memory FFmpeg ইঞ্জিনে YouTube ভিডিও ({ch_label}) তৈরি হচ্ছে...")
@@ -1471,16 +1809,16 @@ def generate_pro_youtube_video(chat_id, topic_request, is_next_part=False, targe
         record_past_topic(data.get("title", ""))
 
         t_res = send_telegram_photo(chat_id, thumb_out, caption=f"🖼️ থাম্বনেইল (Part {part_num}): {data.get('title', '')}")
-        v_res = send_telegram_video(chat_id, video_out, caption=f"🎬 **{data.get('title', '')}**\n\n{data.get('description', '')}")
+        v_res = send_telegram_video(chat_id, video_out, caption=f"🎬 {data.get('title', '')}\n\n{data.get('description', '')}")
 
         did = f"ytpro_{ts}"
-        PENDING_DRAFTS[did] = {
+        set_draft(did, {
             "package": {"yt_title": data.get("title", "New Video"), "yt_description": f"{data.get('description', '')}\n\nTags: {', '.join(data.get('tags', []))}"},
             "target_fb_id": None,
             "target_yt_name": target_yt["name"] if target_yt else None,
             "yt_video_file_id": (v_res or {}).get("result", {}).get("video", {}).get("file_id"),
-            "yt_thumb_file_id": ((t_res or {}).get("result", {}).get("photo") or [{}])[-1].get("file_id")
-        }
+            "yt_thumb_file_id": ((t_res or {}).get("result", {}).get("photo") or [{}])[-1].get("file_id"),
+        })
         kb = {"inline_keyboard": [[{"text": f"▶️ {ch_label}-এ পাবলিশ", "callback_data": f"pub_yt:{did}"}, {"text": "⏭ নেক্সট পার্ট", "callback_data": f"next_ep:{series_name[:20]}"}], [{"text": "🗑 বাতিল", "callback_data": f"pub_cancel:{did}"}]]}
         send_telegram_message(chat_id, "✅ ভিডিও প্রস্তুত ও সিরিজ মেমোরিতে সেভ হয়েছে!", reply_markup=kb)
     except Exception as e:
@@ -1504,7 +1842,7 @@ def generate_full_website(chat_id, request_text):
         with zipfile.ZipFile(zip_p, "w", zipfile.ZIP_DEFLATED) as zf:
             zf.write(html_p, arcname="index.html")
         sid = f"site_{ts}"
-        WEBSITE_PREVIEWS[sid] = {"html": html_code, "info": request_text[:100]}
+        set_website_preview(sid, {"html": html_code, "info": request_text[:100]})
         kb = {"inline_keyboard": [[{"text": "🚀 GitHub Pages-এ পাবলিশ করুন", "callback_data": f"deploy_site:{sid}"}]]}
         send_telegram_document(chat_id, zip_p, caption=f"✅ ওয়েবসাইট প্রস্তুত!{f' 🌐 প্রিভিউ: {SELF_URL}/preview/{sid}' if SELF_URL else ''}", reply_markup=kb)
     except Exception as e:
@@ -1529,7 +1867,8 @@ def generate_pdf_preview_cards(chat_id, query_text=""):
         txt = "\n".join(doc[i].get_text("text") for i in range(min(len(doc), 25)))[:8000]
         doc.close()
         parsed = safe_parse_json(call_gemini([{"parts": [{"text": f"বই: {doc_entry['title']}\n{txt}\n১০টি প্রিভিউ কার্ড JSON: {{\"caption\":\"\",\"slides\":[{{\"badge\":\"কার্ড ১\",\"title\":\"\",\"subtitle\":\"\"}}]}}"}]}], fast_mode=False, max_output_tokens=2000), default={})
-        for idx, s in enumerate(parsed.get("slides", [])[:15]):
+        slides = parsed.get("slides") or [{"badge": "কার্ড ১", "title": doc_entry["title"], "subtitle": "সহজ ভাষায় নতুন অধ্যায়"}]
+        for idx, s in enumerate(slides[:15]):
             p = f"pc_{ts}_{idx}.png"
             create_styled_card_image(s.get("title", doc_entry["title"]), s.get("subtitle", ""), s.get("badge", f"কার্ড {idx+1}"), p, "1:1", idx)
             cards.append(p)
@@ -1550,7 +1889,7 @@ def build_status_report():
         f"• Groq (ভয়েস+AI): {'✅' if GROQ_API_KEY else '❌'} | OpenRouter: {'✅' if OPENROUTER_API_KEY else '❌'}\n"
         f"• লিপ-সিংক (Gradio): {'✅' if HAS_GRADIO else '❌'} | ভয়েস (Edge-TTS): {'✅' if HAS_EDGE_TTS else '❌'}\n"
         f"• লোগো/সিম্বল সেভ: {'✅' if BOT_MEMORY.get('page_symbol_file_id') else '❌'}\n"
-        f"• যুক্ত FB পেজ: **{len(get_all_fb_pages())}টি** | YT চ্যানেল: **{len(get_all_yt_channels())}টি**"
+        f"• যুক্ত FB পেজ: {len(get_all_fb_pages())}টি | YT চ্যানেল: {len(get_all_yt_channels())}টি"
     )
 
 
@@ -1561,7 +1900,7 @@ def execute_command(chat_id, text):
     router_prompt = (
         f"তুমি 'Solo Books' বটের স্মার্ট AI রাউটার। ব্যবহারকারীর কথাটি পড়ে JSON ফরম্যাটে উত্তর দাও:\n"
         f"FB পেজ: {fb_names} | YT চ্যানেল: {yt_names}\nকথা: \"{text}\"\n"
-        "action সমূহ: status, research, daily_content, youtube_video, youtube_long (১০-২০ মিনিটের বড় ভিডিও বা গিটহাব অ্যাকশন বললে), next_part, pdf_preview, website, deploy_website, list_pages, add_fb, add_yt, save_rule, analytics, chat\n"
+        "action সমূহ: status, research, daily_content, upcoming_series, create_ebook, youtube_video, youtube_long, next_part, pdf_preview, website, deploy_website, list_pages, add_fb, add_yt, save_rule, analytics, chat\n"
         'JSON Format ONLY: {"action": "...", "topic": "...", "target_name": "...", "name": "...", "page_id": "...", "token": "...", "refresh_token": "...", "reply": "..."}'
     )
     try:
@@ -1580,6 +1919,10 @@ def execute_command(chat_id, text):
         SUB_AGENT_POOL.submit(run_topic_research, chat_id, topic)
     elif action == "daily_content":
         SUB_AGENT_POOL.submit(generate_daily_content_package, chat_id, topic, target_name)
+    elif action == "upcoming_series":
+        SUB_AGENT_POOL.submit(generate_upcoming_series_banner, chat_id, topic)
+    elif action == "create_ebook":
+        SUB_AGENT_POOL.submit(generate_ebook_pdf, chat_id, topic)
     elif action == "youtube_long":
         SUB_AGENT_POOL.submit(generate_pro_youtube_video, chat_id, topic, False, target_name, True)
     elif action == "youtube_video":
@@ -1591,21 +1934,22 @@ def execute_command(chat_id, text):
     elif action == "website":
         SUB_AGENT_POOL.submit(generate_full_website, chat_id, topic)
     elif action == "deploy_website":
-        if WEBSITE_PREVIEWS:
-            SUB_AGENT_POOL.submit(deploy_website_to_github_pages, chat_id, list(WEBSITE_PREVIEWS.keys())[-1], "")
+        latest_id = get_latest_website_id()
+        if latest_id:
+            SUB_AGENT_POOL.submit(deploy_website_to_github_pages, chat_id, latest_id, "")
         else:
             send_telegram_message(chat_id, "ডিপ্লয় করার মতো কোনো ওয়েবসাইট প্রিভিউ নেই।")
     elif action == "list_pages":
-        fb_l = "\n".join(f"• {p['name']} (`{p['page_id']}`)" for p in get_all_fb_pages()) or "• কোনো পেজ যুক্ত নেই"
+        fb_l = "\n".join(f"• {p['name']} ({p['page_id']})" for p in get_all_fb_pages()) or "• কোনো পেজ যুক্ত নেই"
         yt_l = "\n".join(f"• {c['name']}" for c in get_all_yt_channels()) or "• কোনো চ্যানেল যুক্ত নেই"
-        send_telegram_message(chat_id, f"📘 **Facebook পেজসমূহ:**\n{fb_l}\n\n▶️ **YouTube চ্যানেলসমূহ:**\n{yt_l}")
+        send_telegram_message(chat_id, f"📘 Facebook পেজসমূহ:\n{fb_l}\n\n▶️ YouTube চ্যানেলসমূহ:\n{yt_l}")
     elif action == "add_fb":
         name, pid, tok = intent.get("name", "").strip(), intent.get("page_id", "").strip(), intent.get("token", "").strip()
         if name and pid and tok:
             with MEMORY_LOCK:
                 BOT_MEMORY["fb_pages"] = [p for p in BOT_MEMORY.get("fb_pages", []) if str(p.get("page_id")) != pid] + [{"name": name, "page_id": pid, "access_token": tok}]
             sync_memory_to_channel(note_text=f"📘 নতুন FB পেজ যুক্ত: {name}")
-            send_telegram_message(chat_id, f"✅ Facebook পেজ **{name}** যুক্ত হয়েছে!")
+            send_telegram_message(chat_id, f"✅ Facebook পেজ {name} যুক্ত হয়েছে!")
         else:
             send_telegram_message(chat_id, "⚠️ পেজের নাম, Page ID এবং Access Token দিন।")
     elif action == "add_yt":
@@ -1614,7 +1958,7 @@ def execute_command(chat_id, text):
             with MEMORY_LOCK:
                 BOT_MEMORY["yt_channels"] = [c for c in BOT_MEMORY.get("yt_channels", []) if c.get("refresh_token") != rt] + [{"name": name, "refresh_token": rt}]
             sync_memory_to_channel(note_text=f"▶️ নতুন YT চ্যানেল যুক্ত: {name}")
-            send_telegram_message(chat_id, f"✅ YouTube চ্যানেল **{name}** যুক্ত হয়েছে!")
+            send_telegram_message(chat_id, f"✅ YouTube চ্যানেল {name} যুক্ত হয়েছে!")
         else:
             send_telegram_message(chat_id, "⚠️ চ্যানেলের নাম ও Refresh Token দিন।")
     elif action == "save_rule":
@@ -1644,7 +1988,7 @@ def process_telegram_update(update):
             elif cmd == "pub_yt":
                 SUB_AGENT_POOL.submit(publish_approved_draft, chat_id, val, "youtube")
             elif cmd == "pub_cancel":
-                PENDING_DRAFTS.pop(val, None)
+                pop_draft(val)
                 send_telegram_message(chat_id, "🗑 ড্রাফট বাতিল করা হয়েছে।")
             elif cmd == "deploy_site":
                 SUB_AGENT_POOL.submit(deploy_website_to_github_pages, chat_id, val, "")
@@ -1662,7 +2006,7 @@ def process_telegram_update(update):
     if "document" in msg:
         d = msg["document"]
         entry = register_ebook_in_memory(d["file_id"], d.get("file_name", "ebook.pdf"), msg.get("caption", ""))
-        send_telegram_message(chat_id, f"📚 ই-বুক সেভ হয়েছে: **{entry['title']}** (`{entry['id']}`)")
+        send_telegram_message(chat_id, f"📚 ই-বুক সেভ হয়েছে: {entry['title']} ({entry['id']})")
         return
     if "photo" in msg:
         fid, cap = msg["photo"][-1]["file_id"], (msg.get("caption") or "").strip()
@@ -1721,21 +2065,26 @@ def home():
     return jsonify({"status": "running", "server": SERVER_NAME, "start_time": START_TIME, "fb_pages": len(get_all_fb_pages()), "yt_channels": len(get_all_yt_channels())})
 
 
-@app.route("/health", methods=["GET"])
-@app.route("/ping", methods=["GET"])
+@app.route("/health", methods=["GET", "HEAD"])
+@app.route("/ping", methods=["GET", "HEAD"])
 def health():
     return jsonify(get_server_metrics())
 
 
 @app.route("/preview/<site_id>", methods=["GET"])
 def preview_website(site_id):
-    site = WEBSITE_PREVIEWS.get(site_id)
+    site = get_website_preview(site_id)
     return Response(site["html"], mimetype="text/html") if site else Response("<h1>পাওয়া যায়নি</h1>", status=404)
 
 
 @app.route("/webhook", methods=["POST"])
 @app.route("/telegram/<token>", methods=["POST"])
 def telegram_webhook(token=None):
+    if TELEGRAM_WEBHOOK_SECRET:
+        if request.headers.get("X-Telegram-Bot-Api-Secret-Token", "") != TELEGRAM_WEBHOOK_SECRET:
+            return jsonify({"ok": False, "error": "unauthorized"}), 401
+    elif TELEGRAM_TOKEN and token and token != TELEGRAM_TOKEN:
+        return jsonify({"ok": False, "error": "invalid token"}), 403
     SUB_AGENT_POOL.submit(process_telegram_update, request.get_json(silent=True) or {})
     return jsonify({"ok": True})
 
@@ -1749,6 +2098,11 @@ def facebook_webhook():
 
 
 def startup_init():
+    global STARTUP_DONE
+    with STARTUP_LOCK:
+        if STARTUP_DONE:
+            return
+        STARTUP_DONE = True
     load_memory_from_channel()
     if GEMINI_API_KEY:
         threading.Thread(target=background_model_cache_loop, daemon=True).start()
